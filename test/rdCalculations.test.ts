@@ -25,7 +25,16 @@ import {
 import {
   recalculateRDWithRate,
   calculateMaturityRollover,
+  getFinal3CalendarMonthsWindow,
 } from '../src/utils/rdCalculator';
+import {
+  createTaggedDocumentBundle,
+  mergeDocumentIntoLedger,
+  detectSuspectedDuplicates,
+  removeConfirmedDuplicates,
+  calculateReconciliationSummary,
+} from '../src/utils/ledgerReconciliation';
+import { buildCalculationHistoryRecord } from '../src/utils/calculationHistory';
 import { getApplicablePreClosureRate } from '../src/utils/preClosureRates';
 import {
   createNitcDailyRCDAccountData,
@@ -2607,6 +2616,733 @@ describe('RD Calculation & Interest-Rate Controls Test Suite', () => {
         assert.notEqual(finalResult.expectedMaturityAmount, finalResult.maturityAmount);
       });
     });
+
+    // =========================================================================
+    // Suite 10: Daily RD Enhancement — 90-Day Rule YES/NO, Multi-Document Reconciliation & Option B Duplicates
+    // =========================================================================
+    describe('Suite 10: Daily RD 90-Day Rule (YES/NO), Multi-Document Reconciliation & Option B Duplicates', () => {
+      function makeDailyTxn(
+        dateObj: Date,
+        amount: number,
+        rowNum: number,
+        opts?: { receiptNumber?: string; particulars?: string }
+      ): LedgerTransactionRow {
+        const dd = String(dateObj.getDate()).padStart(2, '0');
+        const mm = String(dateObj.getMonth() + 1).padStart(2, '0');
+        const yyyy = dateObj.getFullYear();
+        return {
+          rowNum,
+          date: `${dd}/${mm}/${yyyy}`,
+          depositDateObj: new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate()),
+          particulars: opts?.particulars || 'Daily RD Collection',
+          paymentDebit: null,
+          receiptCredit: amount,
+          rawReceiptCredit: amount,
+          balance: null,
+          intPaid: null,
+          isSummaryRow: false,
+          isValidPayment: true,
+          receiptNumber: opts?.receiptNumber,
+        };
+      }
+
+      function buildDailyExcessScenario() {
+        // Opening: 01-01-2025, 365 days, Maturity: 01-01-2026, ₹100/day
+        // 205 deposits before final 90 days (₹20,500) + 160 deposits inside final 90 days (₹16,000) = ₹36,500
+        const baseDate = new Date(2025, 0, 1);
+        const maturityDate = new Date(2025, 0, 1 + 365);
+        const periodStart = new Date(maturityDate.getFullYear(), maturityDate.getMonth(), maturityDate.getDate() - 89);
+        const txns: LedgerTransactionRow[] = [];
+
+        for (let i = 0; i < 205; i++) {
+          const d = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + i);
+          txns.push(makeDailyTxn(d, 100, i + 1));
+        }
+        for (let i = 0; i < 160; i++) {
+          const dayOffset = Math.min(i % 89, 89);
+          const d = new Date(periodStart.getFullYear(), periodStart.getMonth(), periodStart.getDate() + dayOffset);
+          txns.push(makeDailyTxn(d, 100, 206 + i));
+        }
+
+        const baseAccount: RDAccountData = {
+          fileName: 'daily_excess_test.xlsx',
+          fileSize: 12000,
+          sheetName: 'Sheet1',
+          customerName: 'Daily RD Test Customer',
+          accountNumber: 'DRD-1001',
+          rdType: 'Daily RD',
+          openingDate: '01-01-2025',
+          configuredOpeningDate: '01-01-2025',
+          maturityDate: '01-01-2026',
+          configuredMaturityDate: '01-01-2026',
+          annualRate: 0.12,
+          selectedInterestRate: 12.0,
+          tenureDays: 365,
+          configuredTenureDays: 365,
+          configuredDailyInstallment: 100,
+          dailySchemeAmount: 100,
+          totalDeposited: 36500,
+          profitEligibleAmount: 36500,
+          nonProfitAmount: 0,
+          normalizedDailyAmount: 100,
+          totalInterest: 0,
+          maturityAmount: 36500,
+          validTransactionCount: txns.length,
+          hasSummaryRow: false,
+          transactions: txns,
+        };
+        return { baseAccount, txns, baseDate, maturityDate };
+      }
+
+      test('1-2. Daily RD 90-day rule YES vs NO with excess in final 90 days', () => {
+        const { baseAccount } = buildDailyExcessScenario();
+
+        // YES mode: A = 7000, X = 29500, Rounded Y = 31338, Maturity = 38338
+        const resYes = recalculateRDWithRate({ ...baseAccount, applyFinal90DayRule: true }, 12.0);
+        assert.equal(resYes.applyFinal90DayRule, true);
+        assert.equal(resYes.actualFinal90DayDeposits, 16000);
+        assert.equal(resYes.required90DayAmount, 9000);
+        assert.equal(resYes.nonProfitAmount, 7000);
+        assert.equal(resYes.profitEligibleAmount, 29500);
+        assert.equal(resYes.roundedY, 31338);
+        assert.equal(resYes.maturityAmount, 38338);
+
+        // NO mode: A = 0, X = 36500, standard Daily RD formula without 90-day deduction
+        const resNo = recalculateRDWithRate({ ...baseAccount, applyFinal90DayRule: false }, 12.0);
+        assert.equal(resNo.applyFinal90DayRule, false);
+        assert.equal(resNo.nonProfitAmount, 0);
+        assert.equal(resNo.nonProfitAmountA, 0);
+        assert.equal(resNo.profitEligibleAmount, 36500);
+        assert.equal(resNo.dailyRDAdjustment?.applyFinal90DayRule, false);
+
+        const expectedStdCalc = calculateDailyRDMaturity(365, 100, 12.0);
+        const expectedStdRounded = roundMaturityY(expectedStdCalc.rawMaturityAmount || 0);
+        assert.equal(resNo.roundedY, expectedStdRounded);
+        assert.equal(resNo.maturityAmount, expectedStdRounded);
+        assert.ok(resNo.maturityAmount > resYes.maturityAmount);
+      });
+
+      test('3-4. Daily RD 90-day rule YES and NO produce identical results when there is no excess in final 90 days', () => {
+        const baseDate = new Date(2025, 0, 1);
+        const txns: LedgerTransactionRow[] = [];
+        for (let i = 0; i < 365; i++) {
+          const d = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + i);
+          txns.push(makeDailyTxn(d, 100, i + 1));
+        }
+        const acct: RDAccountData = {
+          fileName: 'daily_regular.xlsx',
+          fileSize: 10000,
+          sheetName: 'Sheet1',
+          customerName: 'Regular Daily Customer',
+          accountNumber: 'DRD-1002',
+          rdType: 'Daily RD',
+          openingDate: '01-01-2025',
+          configuredOpeningDate: '01-01-2025',
+          configuredTenureDays: 365,
+          configuredDailyInstallment: 100,
+          dailySchemeAmount: 100,
+          tenureDays: 365,
+          annualRate: 0.12,
+          totalDeposited: 36500,
+          profitEligibleAmount: 36500,
+          nonProfitAmount: 0,
+          normalizedDailyAmount: 100,
+          totalInterest: 0,
+          maturityAmount: 36500,
+          validTransactionCount: 365,
+          hasSummaryRow: false,
+          transactions: txns,
+        };
+
+        const resYes = recalculateRDWithRate({ ...acct, applyFinal90DayRule: true }, 12.0);
+        const resNo = recalculateRDWithRate({ ...acct, applyFinal90DayRule: false }, 12.0);
+        assert.equal(resYes.nonProfitAmount, 0);
+        assert.equal(resNo.nonProfitAmount, 0);
+        assert.equal(resYes.maturityAmount, resNo.maturityAmount);
+        assert.equal(resYes.totalInterest, resNo.totalInterest);
+      });
+
+      test('5-9. Multi-document reconciliation: matched, insufficient, additional upload, shortage confirmation, and strict excess rejection', () => {
+        const baseDate = new Date(2025, 0, 1);
+        const expectedPayable = 36500; // ₹100 × 365 days
+
+        // Doc 1: First 200 days (₹20,000) — insufficient
+        const doc1Txns: LedgerTransactionRow[] = [];
+        for (let i = 0; i < 200; i++) {
+          doc1Txns.push(makeDailyTxn(new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + i), 100, i + 1));
+        }
+        const doc1Data: RDAccountData = {
+          fileName: 'day_sheet_part1.xlsx',
+          fileSize: 8000,
+          sheetName: 'Sheet2',
+          documentFormat: 'Excel',
+          isDaySheet: true,
+          customerName: 'Multi Doc Customer',
+          accountNumber: 'DRD-2001',
+          rdType: 'Daily RD',
+          annualRate: 0.12,
+          tenureDays: 365,
+          totalDeposited: 20000,
+          profitEligibleAmount: 20000,
+          nonProfitAmount: 0,
+          dailySchemeAmount: 100,
+          normalizedDailyAmount: 100,
+          totalInterest: 0,
+          maturityAmount: 20000,
+          validTransactionCount: 200,
+          hasSummaryRow: false,
+          transactions: doc1Txns,
+        };
+
+        const bundle1 = createTaggedDocumentBundle(doc1Data, 1);
+        const recInsufficient = calculateReconciliationSummary({
+          documents: [bundle1.documentSource],
+          transactions: bundle1.taggedTransactions,
+          expectedPayableAmount: expectedPayable,
+        });
+        assert.equal(recInsufficient.summary.status, 'insufficient');
+        assert.equal(recInsufficient.summary.shortageAmount, 16500);
+        assert.equal(recInsufficient.summary.excessAmount, 0);
+        assert.equal(recInsufficient.summary.isReconciled, false);
+
+        // User can explicitly confirm genuine missed installments when shortage remains
+        const recConfirmedShortage = calculateReconciliationSummary({
+          documents: [bundle1.documentSource],
+          transactions: bundle1.taggedTransactions,
+          expectedPayableAmount: expectedPayable,
+          confirmedWithShortage: true,
+        });
+        assert.equal(recConfirmedShortage.summary.status, 'confirmed_with_shortage');
+        assert.equal(recConfirmedShortage.summary.isReconciled, true);
+
+        // Upload Doc 2 (Software-Generated PDF): remaining 165 days (₹16,500) -> exact match ₹36,500
+        const doc2Txns: LedgerTransactionRow[] = [];
+        for (let i = 200; i < 365; i++) {
+          doc2Txns.push(makeDailyTxn(new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + i), 100, i - 199));
+        }
+        const doc2Data: RDAccountData = {
+          ...doc1Data,
+          fileName: 'software_ledger_part2.pdf',
+          documentFormat: 'PDF',
+          isDaySheet: false,
+          totalDeposited: 16500,
+          validTransactionCount: 165,
+          transactions: doc2Txns,
+        };
+
+        const mergedMatch = mergeDocumentIntoLedger(
+          [bundle1.documentSource],
+          bundle1.taggedTransactions,
+          doc2Data
+        );
+        assert.equal(mergedMatch.documents.length, 2);
+        assert.equal(mergedMatch.transactions.length, 365);
+        // Verify original document references are preserved on merged entries
+        assert.equal(mergedMatch.transactions[0].sourceDocumentName, 'day_sheet_part1.xlsx');
+        assert.equal(mergedMatch.transactions[250].sourceDocumentName, 'software_ledger_part2.pdf');
+
+        const recMatched = calculateReconciliationSummary({
+          documents: mergedMatch.documents,
+          transactions: mergedMatch.transactions,
+          expectedPayableAmount: expectedPayable,
+        });
+        assert.equal(recMatched.summary.status, 'matched');
+        assert.equal(recMatched.summary.combinedDepositTotal, 36500);
+        assert.equal(recMatched.summary.shortageAmount, 0);
+        assert.equal(recMatched.summary.excessAmount, 0);
+        assert.equal(recMatched.summary.isReconciled, true);
+
+        // Upload Doc 3 pushing combined total ABOVE expected payable -> STRICTLY REJECTED
+        const doc3Data: RDAccountData = {
+          ...doc1Data,
+          fileName: 'extra_receipts.xlsx',
+          totalDeposited: 2500,
+          validTransactionCount: 1,
+          transactions: [makeDailyTxn(new Date(2025, 11, 20), 2500, 1, { receiptNumber: 'RCPT-EXTRA-1' })],
+        };
+        const mergedExcess = mergeDocumentIntoLedger(
+          mergedMatch.documents,
+          mergedMatch.transactions,
+          doc3Data
+        );
+        const recExcess = calculateReconciliationSummary({
+          documents: mergedExcess.documents,
+          transactions: mergedExcess.transactions,
+          expectedPayableAmount: expectedPayable,
+        });
+        assert.equal(recExcess.summary.status, 'excess');
+        assert.equal(recExcess.summary.combinedDepositTotal, 39000);
+        assert.equal(recExcess.summary.excessAmount, 2500);
+        assert.equal(recExcess.summary.isReconciled, false);
+      });
+
+      test('10. Option B Duplicate Handling: highlights suspected duplicates without auto-deleting, removes only user-confirmed rows', () => {
+        const d1 = new Date(2025, 2, 10);
+        const d2 = new Date(2025, 2, 11);
+
+        const doc1Data: RDAccountData = {
+          fileName: 'doc1_branch.xlsx',
+          fileSize: 5000,
+          sheetName: 'Sheet1',
+          documentFormat: 'Excel',
+          customerName: 'Dup Review Customer',
+          accountNumber: 'DRD-3001',
+          rdType: 'Daily RD',
+          annualRate: 0.12,
+          tenureDays: 365,
+          totalDeposited: 200,
+          profitEligibleAmount: 200,
+          nonProfitAmount: 0,
+          dailySchemeAmount: 100,
+          normalizedDailyAmount: 100,
+          totalInterest: 0,
+          maturityAmount: 200,
+          validTransactionCount: 2,
+          hasSummaryRow: false,
+          transactions: [
+            makeDailyTxn(d1, 100, 1, { receiptNumber: 'R-101' }),
+            makeDailyTxn(d2, 100, 2, { receiptNumber: 'R-102' }),
+          ],
+        };
+
+        const doc2Data: RDAccountData = {
+          ...doc1Data,
+          fileName: 'doc2_software.pdf',
+          documentFormat: 'PDF',
+          totalDeposited: 100,
+          validTransactionCount: 1,
+          transactions: [
+            makeDailyTxn(d2, 100, 1, { receiptNumber: 'R-102' }), // Overlapping entry from Doc 2
+          ],
+        };
+
+        const b1 = createTaggedDocumentBundle(doc1Data, 1);
+        const merged = mergeDocumentIntoLedger([b1.documentSource], b1.taggedTransactions, doc2Data);
+
+        // Must NOT auto-delete duplicate — all 3 entries remain until user reviews
+        assert.equal(merged.transactions.length, 3);
+
+        const dupGroups = detectSuspectedDuplicates(merged.transactions);
+        assert.equal(dupGroups.length, 1);
+        assert.equal(dupGroups[0].entryIds.length, 2);
+
+        // Reconciliation is blocked while duplicates are unreviewed (and combined = 300 > expected 200)
+        const preReview = calculateReconciliationSummary({
+          documents: merged.documents,
+          transactions: merged.transactions,
+          expectedPayableAmount: 200,
+          duplicatesReviewed: false,
+        });
+        assert.equal(preReview.summary.isReconciled, false);
+        assert.equal(preReview.summary.suspectedDuplicateGroupsCount, 1);
+
+        // User explicitly selects the extra copy from Doc 2 to remove
+        const duplicateEntryToRemove = dupGroups[0].entryIds[1];
+        const cleaned = removeConfirmedDuplicates(merged.transactions, [duplicateEntryToRemove]);
+        assert.equal(cleaned.length, 2);
+        assert.equal(detectSuspectedDuplicates(cleaned).length, 0);
+
+        const postReview = calculateReconciliationSummary({
+          documents: merged.documents,
+          transactions: cleaned,
+          expectedPayableAmount: 200,
+          duplicatesReviewed: true,
+        });
+        assert.equal(postReview.summary.status, 'matched');
+        assert.equal(postReview.summary.isReconciled, true);
+        assert.equal(cleaned[0].sourceDocumentName, 'doc1_branch.xlsx');
+      });
+
+      test('11-13. Missing installments earn zero interest and post-maturity deposits remain separated', () => {
+        const baseDate = new Date(2025, 0, 1);
+        // Only 200 actual deposits of ₹100 inside tenure (₹20,000) + 1 post-maturity deposit of ₹500
+        const txns: LedgerTransactionRow[] = [];
+        for (let i = 0; i < 200; i++) {
+          txns.push(makeDailyTxn(new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + i), 100, i + 1));
+        }
+        // Post-maturity deposit on 15-01-2026 (> 01-01-2026)
+        txns.push(makeDailyTxn(new Date(2026, 0, 15), 500, 201));
+
+        const partialAccount: RDAccountData = {
+          fileName: 'partial_daily.xlsx',
+          fileSize: 6000,
+          sheetName: 'Sheet1',
+          customerName: 'Partial Daily Customer',
+          accountNumber: 'DRD-4001',
+          rdType: 'Daily RD',
+          openingDate: '01-01-2025',
+          configuredOpeningDate: '01-01-2025',
+          configuredTenureDays: 365,
+          configuredDailyInstallment: 100,
+          dailySchemeAmount: 100,
+          tenureDays: 365,
+          annualRate: 0.12,
+          totalDeposited: 20500,
+          profitEligibleAmount: 20000,
+          nonProfitAmount: 0,
+          normalizedDailyAmount: 100,
+          totalInterest: 0,
+          maturityAmount: 20500,
+          validTransactionCount: 201,
+          hasSummaryRow: false,
+          transactions: txns,
+          applyFinal90DayRule: true,
+        };
+
+        const res = recalculateRDWithRate(partialAccount, 12.0);
+        assert.equal(res.postMaturityDeposits, 500);
+        assert.equal(res.profitEligibleAmount, 20000);
+        assert.equal(res.nonProfitAmount, 0);
+        // Must earn interest strictly on ₹20,000, far lower than full ₹36,500 schedule
+        const fullRes = calculateDailyRDMaturity(365, 100, 12.0);
+        assert.ok(res.totalInterest < fullRes.totalInterest);
+        assert.ok(res.maturityAmount < fullRes.maturityAmount);
+      });
+
+      test('14. Calculation history record persists Daily RD 90-day rule selection (YES and NO) and document sources', () => {
+        const { baseAccount } = buildDailyExcessScenario();
+        const resYes = recalculateRDWithRate({ ...baseAccount, applyFinal90DayRule: true }, 12.0);
+        const resNo = recalculateRDWithRate({ ...baseAccount, applyFinal90DayRule: false }, 12.0);
+
+        const recYes = buildCalculationHistoryRecord(resYes);
+        const recNo = buildCalculationHistoryRecord(resNo);
+
+        assert.equal(recYes.rdType, 'Daily RD');
+        assert.equal(recYes.applyFinal90DayRule, true);
+        assert.equal(recYes.applyFinal3MonthRule, undefined);
+        assert.equal(recNo.applyFinal90DayRule, false);
+        assert.ok(recYes.documentSources.length >= 1);
+      });
+    });
+
+    // =========================================================================
+    // Suite 11: Monthly RD Enhancement — Final 3-Month Rule, 15-Day Rule & Approved Reference Example
+    // =========================================================================
+    describe('Suite 11: Monthly RD Final 3-Month Rule, Final Installment 15-Day Rule & Approved Reference Example', () => {
+      function makeMonthlyTxn(dateStr: string, amount: number, rowNum: number): LedgerTransactionRow {
+        const [dd, mm, yyyy] = dateStr.split('-').map(Number);
+        return {
+          rowNum,
+          date: dateStr,
+          depositDateObj: new Date(yyyy, mm - 1, dd),
+          particulars: `Monthly RD Installment #${rowNum}`,
+          paymentDebit: null,
+          receiptCredit: amount,
+          rawReceiptCredit: amount,
+          balance: null,
+          intPaid: null,
+          isSummaryRow: false,
+          isValidPayment: true,
+        };
+      }
+
+      function buildApprovedReferenceMonthlyAccount(opts?: {
+        applyFinal3MonthRule?: boolean;
+        finalPaymentDate?: string;
+        octAmount?: number;
+        novAmount?: number;
+        decAmount?: number;
+      }): RDAccountData {
+        // Approved Reference Example:
+        // Monthly Installment: ₹2,000 | Tenure: 12 Months
+        // Start Date: 01-01-2026 | Maturity Date: 31-12-2026
+        // Missed Installments: Feb 2026 and Mar 2026
+        // Deposits Jan (2k), Apr-Sep (12k) = ₹14,000
+        // Final 3 Months (Oct, Nov, Dec) = ₹10,000 (Oct 4k, Nov 4k, Dec 2k on 17-12-2026)
+        // Total Actual Deposits = ₹24,000
+        const finalPayDate = opts?.finalPaymentDate || '17-12-2026';
+        const octAmt = opts?.octAmount ?? 4000;
+        const novAmt = opts?.novAmount ?? 4000;
+        const decAmt = opts?.decAmount ?? 2000;
+
+        const entries: Array<[string, number]> = [
+          ['01-01-2026', 2000],
+          // Feb 2026 missed
+          // Mar 2026 missed
+          ['01-04-2026', 2000],
+          ['01-05-2026', 2000],
+          ['01-06-2026', 2000],
+          ['01-07-2026', 2000],
+          ['01-08-2026', 2000],
+          ['01-09-2026', 2000],
+          ['01-10-2026', octAmt],
+          ['01-11-2026', novAmt],
+          [finalPayDate, decAmt],
+        ];
+
+        const txns = entries.map(([d, amt], idx) => makeMonthlyTxn(d, amt, idx + 1));
+        const total = entries.reduce((sum, [, a]) => sum + a, 0);
+
+        return {
+          fileName: 'monthly_reference_2026.xlsx',
+          fileSize: 15000,
+          sheetName: 'MONTHLY',
+          customerName: 'Reference Monthly Customer',
+          accountNumber: 'MRD-2026-01',
+          rdType: 'Monthly RD',
+          openingDate: '01-01-2026',
+          configuredOpeningDate: '01-01-2026',
+          maturityDate: '31-12-2026',
+          configuredMaturityDate: '31-12-2026',
+          expectedMaturityDate: '31-12-2026',
+          period: '12 Months',
+          tenureMonths: 12,
+          configuredTenureMonths: 12,
+          configuredMonthlyInstallment: 2000,
+          schemeAmount: 2000,
+          annualRate: 0.12,
+          selectedInterestRate: 12.0,
+          applyFinal3MonthRule: opts?.applyFinal3MonthRule ?? true,
+          totalDeposited: total,
+          profitEligibleAmount: total,
+          nonProfitAmount: 0,
+          dailySchemeAmount: 0,
+          normalizedDailyAmount: 0,
+          totalInterest: 0,
+          maturityAmount: total,
+          validTransactionCount: txns.length,
+          hasSummaryRow: false,
+          transactions: txns,
+        };
+      }
+
+      test('Approved Reference Example (Final 3-Month Rule = YES, Dec paid 17-12-2026 > 16-12-2026): Non-Profit ₹6,000 (₹4,000 + ₹2,000), Eligible ₹18,000', () => {
+        const account = buildApprovedReferenceMonthlyAccount({
+          applyFinal3MonthRule: true,
+          finalPaymentDate: '17-12-2026',
+        });
+
+        const res = recalculateRDWithRate(account, 12.0);
+        const bd = res.monthlyNonProfitBreakdown;
+        assert.ok(bd);
+
+        assert.equal(bd?.applyFinal3MonthRule, true);
+        assert.equal(bd?.monthlyInstallment, 2000);
+        assert.equal(bd?.expectedTotalDeposits, 24000);
+        assert.equal(bd?.totalActualDeposits, 24000);
+
+        // Final 3 calendar months = Oct, Nov, Dec 2026; Required = 2000 * 3 = 6000 (missed Feb/Mar NOT added!)
+        assert.equal(bd?.final3MonthsLabel, 'Oct 2026, Nov 2026, Dec 2026');
+        assert.equal(bd?.requiredFinal3MonthAmount, 6000);
+        assert.equal(bd?.actualFinal3MonthDeposits, 10000);
+        assert.equal(bd?.final3MonthExcessNonProfit, 4000);
+
+        // Final Installment 15-Day Rule: 31-12-2026 - 15 days = 16-12-2026; paid 17-12-2026 -> Late -> ₹2,000 non-profit
+        assert.equal(bd?.finalInstallmentDeadline, '16-12-2026');
+        assert.equal(bd?.finalInstallmentPaymentDate, '17-12-2026');
+        assert.equal(bd?.isFinalInstallmentLate, true);
+        assert.equal(bd?.lateFinalInstallmentNonProfit, 2000);
+
+        // Separate rules combined without merging/capping: ₹4,000 + ₹2,000 = ₹6,000
+        assert.equal(bd?.totalNonProfitAllocation, 6000);
+        assert.equal(res.nonProfitAmount, 6000);
+
+        // Eligible RD Deposits = ₹24,000 - ₹6,000 = ₹18,000
+        assert.equal(bd?.eligibleRDDeposits, 18000);
+        assert.equal(res.profitEligibleAmount, 18000);
+
+        // Missed months detected accurately
+        assert.deepEqual(bd?.missedInstallmentMonths, ['Feb 2026', 'Mar 2026']);
+        assert.equal(res.missedInstallmentsCount, 2);
+
+        // Verify schedule allocated principal equals exact eligible deposits (₹18,000) and missed months are ₹0
+        const allocatedSum = (res.installmentSchedule || []).reduce((s, p) => s + p.allocatedAmount, 0);
+        assert.equal(roundMoney(allocatedSum), 18000);
+        assert.equal(res.installmentSchedule?.[1].allocatedAmount, 0); // Feb 2026
+        assert.equal(res.installmentSchedule?.[2].allocatedAmount, 0); // Mar 2026
+
+        // Interest calculated strictly on eligible deposits, total maturity = eligible + interest + non-profit
+        assert.ok(res.totalInterest > 0);
+        assert.equal(roundMoney(res.totalDeposited + res.totalInterest), res.maturityAmount);
+        // Must be strictly less than a regular 12×2000 RD maturity (₹25,618.66)
+        assert.ok(res.maturityAmount < 25618.66);
+      });
+
+      test('Approved Reference Example with Final 3-Month Rule = NO: 3-month excess is ₹0, 15-day late rule still applies (₹2,000 non-profit, ₹22,000 eligible)', () => {
+        const account = buildApprovedReferenceMonthlyAccount({
+          applyFinal3MonthRule: false,
+          finalPaymentDate: '17-12-2026',
+        });
+
+        const res = recalculateRDWithRate(account, 12.0);
+        const bd = res.monthlyNonProfitBreakdown;
+        assert.ok(bd);
+
+        assert.equal(bd?.applyFinal3MonthRule, false);
+        assert.equal(bd?.final3MonthExcessNonProfit, 0);
+        assert.equal(bd?.isFinalInstallmentLate, true);
+        assert.equal(bd?.lateFinalInstallmentNonProfit, 2000);
+        assert.equal(bd?.totalNonProfitAllocation, 2000);
+        assert.equal(bd?.eligibleRDDeposits, 22000);
+        assert.equal(res.nonProfitAmount, 2000);
+        assert.equal(res.profitEligibleAmount, 22000);
+
+        const allocatedSum = (res.installmentSchedule || []).reduce((s, p) => s + p.allocatedAmount, 0);
+        assert.equal(roundMoney(allocatedSum), 22000);
+      });
+
+      test('Final Installment 15-Day Rule boundary dates: 15-12-2026 (before) & 16-12-2026 (on deadline) are eligible; 17-12-2026 (after) is non-profit', () => {
+        // Paid 15-12-2026 (before deadline 16-12-2026)
+        const resBefore = recalculateRDWithRate(
+          buildApprovedReferenceMonthlyAccount({
+            applyFinal3MonthRule: true,
+            finalPaymentDate: '15-12-2026',
+            octAmount: 2000,
+            novAmount: 2000,
+            decAmount: 2000,
+          }),
+          12.0
+        );
+        assert.equal(resBefore.monthlyNonProfitBreakdown?.isFinalInstallmentLate, false);
+        assert.equal(resBefore.monthlyNonProfitBreakdown?.lateFinalInstallmentNonProfit, 0);
+        assert.equal(resBefore.monthlyNonProfitBreakdown?.final3MonthExcessNonProfit, 0);
+        assert.equal(resBefore.nonProfitAmount, 0);
+
+        // Paid exactly on deadline 16-12-2026
+        const resOnDeadline = recalculateRDWithRate(
+          buildApprovedReferenceMonthlyAccount({
+            applyFinal3MonthRule: true,
+            finalPaymentDate: '16-12-2026',
+            octAmount: 2000,
+            novAmount: 2000,
+            decAmount: 2000,
+          }),
+          12.0
+        );
+        assert.equal(resOnDeadline.monthlyNonProfitBreakdown?.isFinalInstallmentLate, false);
+        assert.equal(resOnDeadline.monthlyNonProfitBreakdown?.lateFinalInstallmentNonProfit, 0);
+        assert.equal(resOnDeadline.nonProfitAmount, 0);
+
+        // Paid 1 day after deadline 17-12-2026 (no 3-month excess, only 15-day rule triggers)
+        const resAfter = recalculateRDWithRate(
+          buildApprovedReferenceMonthlyAccount({
+            applyFinal3MonthRule: true,
+            finalPaymentDate: '17-12-2026',
+            octAmount: 2000,
+            novAmount: 2000,
+            decAmount: 2000,
+          }),
+          12.0
+        );
+        assert.equal(resAfter.monthlyNonProfitBreakdown?.isFinalInstallmentLate, true);
+        assert.equal(resAfter.monthlyNonProfitBreakdown?.lateFinalInstallmentNonProfit, 2000);
+        assert.equal(resAfter.monthlyNonProfitBreakdown?.final3MonthExcessNonProfit, 0);
+        assert.equal(resAfter.nonProfitAmount, 2000);
+        assert.equal(resAfter.profitEligibleAmount, 18000);
+      });
+
+      test('Final 3-Month Excess Rule = YES with final installment paid on time triggers ONLY 3-month non-profit', () => {
+        const res = recalculateRDWithRate(
+          buildApprovedReferenceMonthlyAccount({
+            applyFinal3MonthRule: true,
+            finalPaymentDate: '15-12-2026', // on time (<= 16-12-2026)
+            octAmount: 4000,
+            novAmount: 4000,
+            decAmount: 2000,
+          }),
+          12.0
+        );
+        assert.equal(res.monthlyNonProfitBreakdown?.final3MonthExcessNonProfit, 4000);
+        assert.equal(res.monthlyNonProfitBreakdown?.lateFinalInstallmentNonProfit, 0);
+        assert.equal(res.nonProfitAmount, 4000);
+        assert.equal(res.profitEligibleAmount, 20000);
+      });
+
+      test('Final 3-Month Excess Rule = NO with excess deposits above expected total preserves full principal in compounding', () => {
+        // Regular Jan–Sep (9 × 2000 = 18000) + excess Oct–Dec (4k + 4k + 2k on time = 10000) = ₹28,000 total
+        const entries: Array<[string, number]> = [
+          ['01-01-2026', 2000], ['01-02-2026', 2000], ['01-03-2026', 2000],
+          ['01-04-2026', 2000], ['01-05-2026', 2000], ['01-06-2026', 2000],
+          ['01-07-2026', 2000], ['01-08-2026', 2000], ['01-09-2026', 2000],
+          ['01-10-2026', 4000], ['01-11-2026', 4000], ['10-12-2026', 2000],
+        ];
+        const txns = entries.map(([d, amt], idx) => makeMonthlyTxn(d, amt, idx + 1));
+        const acct: RDAccountData = {
+          fileName: 'monthly_excess_no_mode.xlsx',
+          fileSize: 10000,
+          sheetName: 'MONTHLY',
+          customerName: 'Monthly Excess NO Mode',
+          accountNumber: 'MRD-2026-02',
+          rdType: 'Monthly RD',
+          openingDate: '01-01-2026',
+          configuredOpeningDate: '01-01-2026',
+          maturityDate: '31-12-2026',
+          configuredMaturityDate: '31-12-2026',
+          period: '12 Months',
+          tenureMonths: 12,
+          configuredTenureMonths: 12,
+          configuredMonthlyInstallment: 2000,
+          schemeAmount: 2000,
+          annualRate: 0.12,
+          applyFinal3MonthRule: false,
+          totalDeposited: 28000,
+          profitEligibleAmount: 28000,
+          nonProfitAmount: 0,
+          dailySchemeAmount: 0,
+          normalizedDailyAmount: 0,
+          totalInterest: 0,
+          maturityAmount: 28000,
+          validTransactionCount: 12,
+          hasSummaryRow: false,
+          transactions: txns,
+        };
+
+        const resNo = recalculateRDWithRate(acct, 12.0);
+        assert.equal(resNo.nonProfitAmount, 0);
+        assert.equal(resNo.profitEligibleAmount, 28000);
+        const allocatedSum = (resNo.installmentSchedule || []).reduce((s, p) => s + p.allocatedAmount, 0);
+        assert.equal(roundMoney(allocatedSum), 28000);
+        assert.equal(roundMoney(resNo.totalDeposited + resNo.totalInterest), resNo.maturityAmount);
+        assert.ok(resNo.totalInterest > 1618.66); // More principal eligible than regular 24k RD
+      });
+
+      test('Multiple lump-sum deposits in final 3 calendar months are summed accurately and window handles 1st-of-month maturity', () => {
+        const wDec31 = getFinal3CalendarMonthsWindow(new Date(2026, 11, 31));
+        assert.equal(wDec31.label, 'Oct 2026, Nov 2026, Dec 2026');
+
+        const wJan1 = getFinal3CalendarMonthsWindow(new Date(2027, 0, 1));
+        assert.equal(wJan1.label, 'Oct 2026, Nov 2026, Dec 2026');
+
+        // Split Oct deposits into 2 lump sums (₹2,000 + ₹3,000) + Nov ₹3,000 + Dec ₹2,000 = ₹10,000
+        const acct = buildApprovedReferenceMonthlyAccount({
+          applyFinal3MonthRule: true,
+          finalPaymentDate: '15-12-2026',
+          octAmount: 2000,
+          novAmount: 3000,
+          decAmount: 2000,
+        });
+        acct.transactions.push(makeMonthlyTxn('18-10-2026', 3000, 99));
+        acct.totalDeposited += 3000;
+
+        const res = recalculateRDWithRate(acct, 12.0);
+        assert.equal(res.monthlyNonProfitBreakdown?.actualFinal3MonthDeposits, 10000);
+        assert.equal(res.monthlyNonProfitBreakdown?.final3MonthExcessNonProfit, 4000);
+      });
+
+      test('Rule isolation and history record persistence for Monthly RD (YES and NO)', () => {
+        const resYes = recalculateRDWithRate(
+          buildApprovedReferenceMonthlyAccount({ applyFinal3MonthRule: true }),
+          12.0
+        );
+        const resNo = recalculateRDWithRate(
+          buildApprovedReferenceMonthlyAccount({ applyFinal3MonthRule: false }),
+          12.0
+        );
+
+        // Monthly RD must NOT attach Daily 90-day adjustment
+        assert.equal(resYes.dailyRDAdjustment, undefined);
+        assert.equal(resYes.applyFinal3MonthRule, true);
+        assert.equal(resNo.applyFinal3MonthRule, false);
+
+        const recYes = buildCalculationHistoryRecord(resYes);
+        const recNo = buildCalculationHistoryRecord(resNo);
+        assert.equal(recYes.rdType, 'Monthly RD');
+        assert.equal(recYes.applyFinal3MonthRule, true);
+        assert.equal(recYes.applyFinal90DayRule, undefined);
+        assert.equal(recNo.applyFinal3MonthRule, false);
+      });
+    });
   });
 });
+
 

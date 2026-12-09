@@ -42,6 +42,12 @@ export const generateExcelReport = (data: RDAccountData) => {
   // SHEET 1 - RD SUMMARY
   // ============================================================
 
+  const eligibleAmount = Number(
+    accountData.profitEligibleAmount ?? Math.max(0, totalDeposited - Number(accountData.nonProfitAmount || 0))
+  );
+  const nonProfitAmount = Number(accountData.nonProfitAmount || 0);
+  const mb = accountData.monthlyNonProfitBreakdown;
+
   const summaryData = [
     ['RD CALCULATOR REPORT'],
     ['Recurring Deposit Calculation Statement'],
@@ -55,14 +61,38 @@ export const generateExcelReport = (data: RDAccountData) => {
     ['Maturity Date', maturityDate],
     ['Period / Tenure', period],
     ['Interest Rate', interestRate],
+    [
+      rdType === 'Monthly RD' ? 'Apply Final 3-Month Rule?' : 'Apply Final 90-Day Rule?',
+      rdType === 'Monthly RD'
+        ? (accountData.applyFinal3MonthRule === false ? 'NO' : 'YES')
+        : (accountData.applyFinal90DayRule === false ? 'NO' : 'YES'),
+    ],
     ['Number of Transactions', accountData.validTransactionCount || transactions.length],
 
     [],
 
     ['FINANCIAL SUMMARY'],
     ['Total Deposited', totalDeposited],
+    ['Eligible RD Deposits', eligibleAmount],
+    ['Total Non-Profit Allocation', nonProfitAmount],
     ['Total Interest', totalInterest],
     ['Maturity Amount', maturityAmount],
+
+    ...(mb
+      ? [
+          [],
+          ['MONTHLY RD NON-PROFIT BREAKDOWN'],
+          ['Expected Total Deposits', mb.expectedTotalDeposits],
+          ['Missing Installments', mb.missedInstallmentsCount > 0 ? `${mb.missedInstallmentsCount} (${mb.missedInstallmentMonths.join(', ')})` : 'None (0)'],
+          [`Required Final 3-Month Amount (${mb.final3MonthsLabel})`, mb.requiredFinal3MonthAmount],
+          ['Actual Final 3-Month Deposits', mb.actualFinal3MonthDeposits],
+          ['Final 3-Month Excess Non-Profit', mb.final3MonthExcessNonProfit],
+          ['Final Installment Payment Date', mb.finalInstallmentPaymentDate || '-'],
+          ['Final Installment Deadline (Maturity - 15 Days)', mb.finalInstallmentDeadline || '-'],
+          ['Late Final Installment Non-Profit', mb.lateFinalInstallmentNonProfit],
+          ['Total Non-Profit Allocation', mb.totalNonProfitAllocation],
+        ]
+      : []),
 
     [],
 
@@ -72,35 +102,35 @@ export const generateExcelReport = (data: RDAccountData) => {
       ? [
           [
             '1',
-            'Monthly Installment',
-            'Total Deposited ÷ Number of Deposits',
+            'Final 3-Month Excess Rule',
+            `Apply Final 3-Month Rule = ${accountData.applyFinal3MonthRule === false ? 'NO' : 'YES'} (Required = Monthly Installment × 3)`,
           ],
           [
             '2',
-            'Progressive Interest',
-            'Interest = Installment × Monthly Rate × Months Remaining',
+            'Final Installment 15-Day Rule',
+            'Evaluated separately: final installment paid after (Maturity Date - 15 days) goes to non-profit.',
           ],
           [
             '3',
             'Final Maturity',
-            'Maturity Amount = Total Deposited + Total Interest',
+            'Interest calculated strictly on eligible RD deposits + non-profit principal returned without interest.',
           ],
         ]
       : [
           [
             '1',
-            'Deposit Normalization',
-            'Daily RD Amount = Total Deposited ÷ 365',
+            'Actual Deposit Basis',
+            'Maturity calculated from actual eligible deposits during the RD period.',
           ],
           [
             '2',
-            'Progressive Interest',
-            'Day i Interest = Daily Amount × Annual Rate × (i ÷ 365)',
+            'Final 90-Day Rule',
+            `Apply Final 90-Day Rule = ${accountData.applyFinal90DayRule === false ? 'NO (Standard Daily RD)' : 'YES (Excess over Daily Installment × 90 moved to Non-Profit A)'}`,
           ],
           [
             '3',
             'Final Maturity',
-            'Maturity Amount = Total Deposited + Total Interest',
+            'Rounded Y + Non-Profit Amount A.',
           ],
         ]),
 
@@ -115,7 +145,7 @@ export const generateExcelReport = (data: RDAccountData) => {
 
   // Column widths
   summarySheet['!cols'] = [
-    { wch: 25 },
+    { wch: 36 },
     { wch: 28 },
     { wch: 65 },
   ];
@@ -134,14 +164,6 @@ export const generateExcelReport = (data: RDAccountData) => {
       s: { r: 3, c: 0 },
       e: { r: 3, c: 2 },
     },
-    {
-      s: { r: 13, c: 0 },
-      e: { r: 13, c: 2 },
-    },
-    {
-      s: { r: 18, c: 0 },
-      e: { r: 18, c: 2 },
-    },
   ];
 
   // ============================================================
@@ -152,6 +174,7 @@ export const generateExcelReport = (data: RDAccountData) => {
     [
       'Row',
       'Date',
+      'Source Document',
       'Particulars',
       'Debit',
       'Receipt / Credit',
@@ -165,17 +188,20 @@ export const generateExcelReport = (data: RDAccountData) => {
       return [
         transaction.rowNum || index + 1,
         transaction.date || '',
+        transaction.sourceDocumentName || accountData.fileName || '',
         transaction.particulars || '',
-        transaction.debit != null
+        transaction.paymentDebit != null && transaction.paymentDebit !== ''
+          ? Number(transaction.paymentDebit)
+          : transaction.debit != null
           ? Number(transaction.debit)
           : '',
-        transaction.rawReceipt ||
-          transaction.payment ||
-          '',
-        transaction.balance != null
+        transaction.receiptCredit != null
+          ? Number(transaction.receiptCredit)
+          : transaction.rawReceiptCredit || transaction.rawReceipt || transaction.payment || '',
+        transaction.balance != null && transaction.balance !== ''
           ? Number(transaction.balance)
           : '',
-        transaction.intPaid != null
+        transaction.intPaid != null && transaction.intPaid !== ''
           ? Number(transaction.intPaid)
           : '',
       ];
@@ -184,6 +210,7 @@ export const generateExcelReport = (data: RDAccountData) => {
 
   if (ledgerRows.length === 0) {
     ledgerRows.push([
+      '',
       '',
       '',
       'No transaction records available',
@@ -202,6 +229,7 @@ export const generateExcelReport = (data: RDAccountData) => {
   ledgerSheet['!cols'] = [
     { wch: 8 },
     { wch: 15 },
+    { wch: 28 },
     { wch: 40 },
     { wch: 15 },
     { wch: 18 },
@@ -226,9 +254,17 @@ export const generateExcelReport = (data: RDAccountData) => {
     ['RD Type', rdType],
     ['Interest Rate', interestRate],
     ['Period', period],
+    [
+      rdType === 'Monthly RD' ? 'Apply Final 3-Month Rule?' : 'Apply Final 90-Day Rule?',
+      rdType === 'Monthly RD'
+        ? (accountData.applyFinal3MonthRule === false ? 'NO' : 'YES')
+        : (accountData.applyFinal90DayRule === false ? 'NO' : 'YES'),
+    ],
 
     [],
     ['Total Deposited', totalDeposited],
+    ['Eligible RD Deposits', eligibleAmount],
+    ['Total Non-Profit Allocation', nonProfitAmount],
     ['Total Interest', totalInterest],
     ['Maturity Amount', maturityAmount],
 

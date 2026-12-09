@@ -2,6 +2,7 @@ import {
   RDAccountData,
   MonthlyRDInstallmentPeriod,
   MonthlyRDCalculationLog,
+  MonthlyRDNonProfitBreakdown,
   MaturityRolloverDetails,
   DailyRD90DayAdjustmentDetails,
 } from '../types';
@@ -193,6 +194,48 @@ function formatDate(date: Date | null): string {
   return `${day}-${month}-${year}`;
 }
 
+const SHORT_MONTH_NAMES = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+function formatMonthYear(date: Date): string {
+  return `${SHORT_MONTH_NAMES[date.getMonth()]} ${date.getFullYear()}`;
+}
+
+/**
+ * Determine the final 3 calendar months window for a Monthly RD.
+ *
+ * - If maturityDate is on the 1st of a month (e.g. 01 Jan 2027), the final 3 full
+ *   calendar months preceding maturity are M-3, M-2, M-1 (Oct, Nov, Dec 2026).
+ * - Otherwise (e.g. 31 Dec 2026 or 20 Aug 2026), the final 3 calendar months are
+ *   M-2, M-1, M (Oct, Nov, Dec 2026 or Jun, Jul, Aug 2026).
+ */
+export function getFinal3CalendarMonthsWindow(maturityDate: Date): {
+  startDate: Date;
+  endDate: Date;
+  label: string;
+} {
+  const year = maturityDate.getFullYear();
+  const month = maturityDate.getMonth();
+  const day = maturityDate.getDate();
+
+  const startOffset = day === 1 ? -3 : -2;
+  const startDate = new Date(year, month + startOffset, 1);
+  const endDate = new Date(year, month, day);
+
+  const monthLabels: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    monthLabels.push(formatMonthYear(new Date(year, month + startOffset + i, 1)));
+  }
+
+  return {
+    startDate,
+    endDate,
+    label: monthLabels.join(', '),
+  };
+}
+
 /**
  * Recalculate an already parsed RD ledger using a user-selected
  * annual interest rate.
@@ -242,16 +285,22 @@ export function recalculateRDWithRate(
         ? data.tenureDays
         : 365;
 
+    const applyFinal90DayRule =
+      data.applyFinal90DayRule !== undefined ? data.applyFinal90DayRule : true;
+
     const authoritativeOpeningDate = data.configuredOpeningDate || data.openingDate;
     const openingDateObj = parseDate(authoritativeOpeningDate);
-    const computedMaturityDateObj = openingDateObj
-      ? new Date(
-          openingDateObj.getFullYear(),
-          openingDateObj.getMonth(),
-          openingDateObj.getDate() + tenureDays
-        )
-      : parseDate(data.maturityDate);
+    const computedMaturityDateObj =
+      parseDate(data.configuredMaturityDate) ||
+      (openingDateObj
+        ? new Date(
+            openingDateObj.getFullYear(),
+            openingDateObj.getMonth(),
+            openingDateObj.getDate() + tenureDays
+          )
+        : parseDate(data.maturityDate));
 
+    let effectiveTotalDeposited = totalDeposited;
     let profitEligibleAmount: number;
     let nonProfitAmount: number;
     let nonProfitAmountA: number;
@@ -275,8 +324,11 @@ export function recalculateRDWithRate(
         safeRate,
         tenureDays,
         openingDateObj,
-        computedMaturityDateObj
+        computedMaturityDateObj,
+        data.schemeCode,
+        applyFinal90DayRule
       );
+      effectiveTotalDeposited = nonProfitRes.totalActualDeposits;
       profitEligibleAmount = nonProfitRes.profitEligibleAmount;
       nonProfitAmount = nonProfitRes.nonProfitAmount;
       nonProfitAmountA = nonProfitRes.nonProfitAmountA;
@@ -292,16 +344,17 @@ export function recalculateRDWithRate(
       postMaturityDeposits = nonProfitRes.postMaturityDeposits;
       dailyRDAdjustment = nonProfitRes.dailyRDAdjustment;
     } else {
-      nonProfitAmount = roundAmount(
+      const rawNonProfit = roundAmount(
         data.nonProfitAmount !== undefined
           ? data.nonProfitAmount
           : 0
       );
+      nonProfitAmount = applyFinal90DayRule ? rawNonProfit : 0;
       nonProfitAmountA = nonProfitAmount;
       postMaturityDeposits = roundAmount(data.postMaturityDeposits || 0);
-      const depositsDuringRDPeriod = roundAmount(Math.max(0, totalDeposited - postMaturityDeposits));
+      const depositsDuringRDPeriod = roundAmount(Math.max(0, effectiveTotalDeposited - postMaturityDeposits));
       profitEligibleAmount = roundAmount(
-        data.profitEligibleAmount !== undefined
+        applyFinal90DayRule && data.profitEligibleAmount !== undefined
           ? data.profitEligibleAmount
           : Math.max(0, depositsDuringRDPeriod - nonProfitAmount)
       );
@@ -318,12 +371,12 @@ export function recalculateRDWithRate(
       maturityAmount = roundAmount(roundedY + nonProfitAmount);
       totalInterest = roundAmount(maturityAmount - depositsDuringRDPeriod);
       required90DayAmount = data.required90DayAmount !== undefined ? data.required90DayAmount : roundAmount(normalizedDailyAmount * 90);
-      actualFinal90DayDeposits = data.actualFinal90DayDeposits !== undefined ? data.actualFinal90DayDeposits : (nonProfitAmount + required90DayAmount);
+      actualFinal90DayDeposits = data.actualFinal90DayDeposits !== undefined ? data.actualFinal90DayDeposits : (rawNonProfit + required90DayAmount);
       final90DayCollectionCount = data.final90DayCollectionCount !== undefined
         ? data.final90DayCollectionCount
         : (actualFinal90DayDeposits > 0 ? Math.round(actualFinal90DayDeposits / (normalizedDailyAmount || 100)) : 0);
       dailyRDAdjustment = {
-        totalActualDeposits: totalDeposited,
+        totalActualDeposits: effectiveTotalDeposited,
         depositsDuringRDPeriod,
         postMaturityDeposits,
         final90DayCollectionCount,
@@ -336,6 +389,7 @@ export function recalculateRDWithRate(
         finalMaturityAmount: maturityAmount,
         totalInterest,
         dailyInstallment: normalizedDailyAmount,
+        applyFinal90DayRule,
       };
     }
 
@@ -354,7 +408,9 @@ export function recalculateRDWithRate(
 
       selectedInterestRate: safeRate,
 
-      totalDeposited,
+      applyFinal90DayRule,
+
+      totalDeposited: effectiveTotalDeposited,
 
       profitEligibleAmount,
 
@@ -418,6 +474,9 @@ export function recalculateRDWithRate(
   // ===========================================================================
 
   if (data.rdType === 'Monthly RD') {
+    const applyFinal3MonthRule =
+      data.applyFinal3MonthRule !== undefined ? data.applyFinal3MonthRule : true;
+
     // -------------------------------------------------------------------------
     // Determine tenure in months
     // -------------------------------------------------------------------------
@@ -469,14 +528,10 @@ export function recalculateRDWithRate(
     const openingDate = parseFlexibleDate(authoritativeOpeningDate);
 
     let maturityDate =
-      data.configuredOpeningDate && openingDate
-        ? addMonths(openingDate, tenureMonths)
-        : parseFlexibleDate(data.maturityDate);
-
-    // -------------------------------------------------------------------------
-    // If maturity date is not available in the ledger,
-    // calculate it from the opening date + tenure.
-    // -------------------------------------------------------------------------
+      parseFlexibleDate(data.configuredMaturityDate) ||
+      (data.configuredOpeningDate && openingDate
+        ? parseFlexibleDate(data.expectedMaturityDate) || addMonths(openingDate, tenureMonths)
+        : parseFlexibleDate(data.maturityDate));
 
     if (!maturityDate && openingDate) {
       maturityDate = addMonths(
@@ -486,20 +541,12 @@ export function recalculateRDWithRate(
     }
 
     // -------------------------------------------------------------------------
-    // Last profitable payment date
-    //
-    // Maturity date - 15 days
+    // Final Installment 15-Day Rule Deadline: Maturity Date - 15 calendar days
     // -------------------------------------------------------------------------
 
-    let lastProfitablePaymentDate: Date | null =
-      null;
-
-    if (maturityDate) {
-      lastProfitablePaymentDate = addDays(
-        maturityDate,
-        -15
-      );
-    }
+    const lastProfitablePaymentDate: Date | null = maturityDate
+      ? addDays(maturityDate, -15)
+      : null;
 
     // -------------------------------------------------------------------------
     // Monthly interest rate
@@ -540,7 +587,6 @@ export function recalculateRDWithRate(
         }
       }
 
-      // Check for recorded interest in intPaid column or particulars
       if (tx.intPaid !== null && tx.intPaid !== undefined && tx.intPaid !== '') {
         const intNum =
           typeof tx.intPaid === 'number'
@@ -558,7 +604,7 @@ export function recalculateRDWithRate(
 
     const monthlyDeposits = (data.transactions || [])
       .filter((transaction) => {
-        if (transaction.isSummaryRow) return false;
+        if (transaction.isSummaryRow || transaction.isClosureRow) return false;
         const partLower = String(transaction.particulars || '').toLowerCase();
         const debitNum =
           transaction.paymentDebit !== null && transaction.paymentDebit !== undefined
@@ -603,68 +649,163 @@ export function recalculateRDWithRate(
         return a.date.getTime() - b.date.getTime();
       });
 
+    // Compute authoritative total actual deposits from valid transactions when present
+    const txTotalDeposited = roundAmount(
+      monthlyDeposits.reduce((sum, d) => sum + d.amount, 0)
+    );
+    const effectiveTotalDeposited =
+      monthlyDeposits.length > 0 ? txTotalDeposited : totalDeposited;
+
+    const numberOfMonths = Math.max(1, tenureMonths);
+
     // -------------------------------------------------------------------------
-    // Calculate profit-eligible and non-profit amounts
-    // Distinguish normal payments, overdue payments, and over-tenure payments
+    // Classify over-tenure payments (> maturityDate) BEFORE inferring fallback installment
     // -------------------------------------------------------------------------
 
-    let profitEligibleAmount = 0;
-    let nonProfitAmount = 0;
+    let overTenureNonProfit = 0;
 
     const classifiedDeposits = monthlyDeposits.map((deposit) => {
-      // Payments strictly after maturity date are non-profit (over-tenure)
       const isOverTenure =
         maturityDate && deposit.date
           ? deposit.date.getTime() > maturityDate.getTime()
           : false;
 
       if (isOverTenure) {
-        nonProfitAmount += deposit.amount;
-      } else {
-        profitEligibleAmount += deposit.amount;
+        overTenureNonProfit += deposit.amount;
       }
 
       return {
         ...deposit,
+        isOverTenure,
         isNonProfit: isOverTenure,
       };
     });
 
-    profitEligibleAmount = roundAmount(profitEligibleAmount);
-    nonProfitAmount = roundAmount(nonProfitAmount);
+    overTenureNonProfit = roundAmount(overTenureNonProfit);
+    const inTenureDeposits = classifiedDeposits.filter((d) => !d.isOverTenure);
+    const inTenureTotal = roundAmount(
+      inTenureDeposits.reduce((sum, d) => sum + d.amount, 0)
+    );
 
-    if (Math.abs(profitEligibleAmount + nonProfitAmount - totalDeposited) > 0.01) {
-      profitEligibleAmount = totalDeposited;
-      nonProfitAmount = 0;
-    }
-
-    // -------------------------------------------------------------------------
-    // MONTHLY RD COMPOUNDING CALCULATION WITH INSTALLMENT ALLOCATION
-    //
-    // Reference Workbook: CALCULATION OF RD - 2026 FEB 04 - 12%.xlsx (MONTHLY sheet)
-    //
-    // Handles missed and combined installments:
-    // When a customer misses installments and pays combined (e.g. ₹2,000 monthly
-    // paid as ₹6,000 in month 4 covering 3 installments), allocate ₹2,000 across
-    // each of the 3 due periods rather than compressing into 1 period and
-    // double-counting phantom installments at the end of the term.
-    // -------------------------------------------------------------------------
-
-    const numberOfMonths = Math.max(1, tenureMonths);
     let expectedInstallment =
       data.configuredMonthlyInstallment && data.configuredMonthlyInstallment > 0
         ? data.configuredMonthlyInstallment
         : data.schemeAmount && data.schemeAmount > 0
         ? data.schemeAmount
-        : profitEligibleAmount > 0
-        ? profitEligibleAmount / numberOfMonths
-        : totalDeposited / numberOfMonths;
+        : inTenureTotal > 0
+        ? inTenureTotal / numberOfMonths
+        : effectiveTotalDeposited > 0
+        ? effectiveTotalDeposited / numberOfMonths
+        : 2000;
 
     if (expectedInstallment <= 0) {
       expectedInstallment = 2000;
     }
 
+    const expectedTotalDeposits = roundAmount(expectedInstallment * numberOfMonths);
+
+    // -------------------------------------------------------------------------
+    // RULE 1: Monthly RD Final 3-Month Excess Rule (Controlled by applyFinal3MonthRule)
+    //   Required Final 3-Month Amount = Monthly Installment * 3
+    //   (Missed earlier installments are NOT added to the required 3-month amount)
+    //   Final 3-Month Non-Profit = MAX(0, Actual Final 3-Month Deposits - Required)
+    // -------------------------------------------------------------------------
+
+    const final3Window = maturityDate
+      ? getFinal3CalendarMonthsWindow(maturityDate)
+      : null;
+
+    const requiredFinal3MonthAmount = roundAmount(expectedInstallment * 3);
+    let actualFinal3MonthDeposits = 0;
+
+    if (final3Window) {
+      const wStart = final3Window.startDate.getTime();
+      const wEnd = final3Window.endDate.getTime();
+      for (const dep of inTenureDeposits) {
+        if (dep.date) {
+          const t = dep.date.getTime();
+          if (t >= wStart && t <= wEnd) {
+            actualFinal3MonthDeposits += dep.amount;
+          }
+        }
+      }
+    }
+    actualFinal3MonthDeposits = roundAmount(actualFinal3MonthDeposits);
+
+    const final3MonthExcessNonProfit = applyFinal3MonthRule
+      ? roundAmount(Math.max(0, actualFinal3MonthDeposits - requiredFinal3MonthAmount))
+      : 0;
+
+    // -------------------------------------------------------------------------
+    // RULE 2: Monthly RD Final Installment 15-Day Rule (ALWAYS evaluated separately)
+    //   Deadline = Maturity Date - 15 calendar days
+    //   Applies ONLY to the final installment (chronologically last in-tenure deposit)
+    //   Paid <= Deadline -> RD eligible
+    //   Paid > Deadline  -> Final installment amount goes to non-profit
+    // -------------------------------------------------------------------------
+
+    const datedInTenureDeposits = inTenureDeposits.filter((d) => d.date !== null);
+    const finalInstallmentDeposit =
+      datedInTenureDeposits.length > 0
+        ? datedInTenureDeposits[datedInTenureDeposits.length - 1]
+        : null;
+
+    const isFinalInstallmentLate = Boolean(
+      finalInstallmentDeposit &&
+        finalInstallmentDeposit.date &&
+        lastProfitablePaymentDate &&
+        finalInstallmentDeposit.date.getTime() > lastProfitablePaymentDate.getTime()
+    );
+
+    const finalInstallmentAmount = finalInstallmentDeposit
+      ? roundAmount(Math.min(finalInstallmentDeposit.amount, expectedInstallment))
+      : 0;
+
+    const lateFinalInstallmentNonProfit = isFinalInstallmentLate
+      ? finalInstallmentAmount
+      : 0;
+
+    // -------------------------------------------------------------------------
+    // Combine Non-Profit Allocations Separately (DO NOT merge or cap together)
+    // -------------------------------------------------------------------------
+
+    const rawTotalNonProfit = roundAmount(
+      final3MonthExcessNonProfit + lateFinalInstallmentNonProfit + overTenureNonProfit
+    );
+    const nonProfitAmount = roundAmount(
+      Math.min(effectiveTotalDeposited, rawTotalNonProfit)
+    );
+    const profitEligibleAmount = roundAmount(
+      Math.max(0, effectiveTotalDeposited - nonProfitAmount)
+    );
+
+    // -------------------------------------------------------------------------
+    // Detect calendar-missed installment months across the RD tenure
+    // -------------------------------------------------------------------------
+
     const openingDateObj = parseFlexibleDate(authoritativeOpeningDate);
+    const depositedMonthKeys = new Set<string>();
+    for (const dep of inTenureDeposits) {
+      if (dep.date) {
+        depositedMonthKeys.add(`${dep.date.getFullYear()}-${dep.date.getMonth()}`);
+      }
+    }
+
+    const missedInstallmentMonths: string[] = [];
+    if (openingDateObj && inTenureDeposits.length > 0) {
+      for (let m = 0; m < numberOfMonths; m++) {
+        const slotDate = addMonths(openingDateObj, m);
+        const key = `${slotDate.getFullYear()}-${slotDate.getMonth()}`;
+        if (!depositedMonthKeys.has(key)) {
+          missedInstallmentMonths.push(formatMonthYear(slotDate));
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // MONTHLY RD COMPOUNDING CALCULATION WITH INSTALLMENT ALLOCATION
+    // -------------------------------------------------------------------------
+
     const installmentSchedule: MonthlyRDInstallmentPeriod[] = [];
 
     for (let m = 1; m <= numberOfMonths; m++) {
@@ -692,62 +833,160 @@ export function recalculateRDWithRate(
     let overdueCount = 0;
     const diagnosticNotes: string[] = [];
 
-    const eligibleDeposits = classifiedDeposits.filter((d) => !d.isNonProfit);
-
-    for (const dep of eligibleDeposits) {
-      const installmentsCovered = Math.max(
-        1,
-        Math.round(dep.amount / expectedInstallment)
+    if (final3MonthExcessNonProfit > 0) {
+      diagnosticNotes.push(
+        `Final 3-Month Rule (${final3Window?.label || 'Final 3 Months'}): Actual deposits ₹${actualFinal3MonthDeposits.toFixed(
+          2
+        )} exceeded required ₹${requiredFinal3MonthAmount.toFixed(
+          2
+        )} by ₹${final3MonthExcessNonProfit.toFixed(2)} (Non-Profit).`
       );
+    } else if (!applyFinal3MonthRule && actualFinal3MonthDeposits > requiredFinal3MonthAmount) {
+      diagnosticNotes.push(
+        `Final 3-Month Rule is set to NO: ₹${roundAmount(
+          actualFinal3MonthDeposits - requiredFinal3MonthAmount
+        ).toFixed(2)} final 3-month excess remains eligible for RD interest.`
+      );
+    }
 
-      if (installmentsCovered > 1) {
-        combinedPaymentsDetected++;
-        diagnosticNotes.push(
-          `Combined payment of ₹${dep.amount.toFixed(
-            2
-          )} on ${dep.dateStr || 'ledger date'} allocated to ${installmentsCovered} installments of ₹${expectedInstallment.toFixed(
-            2
-          )} each.`
+    if (isFinalInstallmentLate && finalInstallmentDeposit) {
+      diagnosticNotes.push(
+        `Final Installment 15-Day Rule: Final installment paid on ${
+          finalInstallmentDeposit.dateStr
+        } is after deadline ${formatDate(
+          lastProfitablePaymentDate
+        )}; ₹${lateFinalInstallmentNonProfit.toFixed(2)} allocated to Non-Profit.`
+      );
+    }
+
+    const hasMonthlyRuleNonProfit =
+      final3MonthExcessNonProfit > 0 || lateFinalInstallmentNonProfit > 0;
+    const useCalendarMonthAllocation =
+      hasMonthlyRuleNonProfit || inTenureTotal > expectedTotalDeposits;
+
+    if (!useCalendarMonthAllocation) {
+      // Preserve exact existing sequential + combined-payment allocation behavior
+      for (const dep of inTenureDeposits) {
+        const installmentsCovered = Math.max(
+          1,
+          Math.round(dep.amount / expectedInstallment)
         );
+
+        if (installmentsCovered > 1) {
+          combinedPaymentsDetected++;
+          diagnosticNotes.push(
+            `Combined payment of ₹${dep.amount.toFixed(
+              2
+            )} on ${dep.dateStr || 'ledger date'} allocated to ${installmentsCovered} installments of ₹${expectedInstallment.toFixed(
+              2
+            )} each.`
+          );
+        }
+
+        for (
+          let k = 0;
+          k < installmentsCovered && currentSlot < numberOfMonths;
+          k++
+        ) {
+          const slot = installmentSchedule[currentSlot];
+          slot.allocatedAmount = expectedInstallment;
+          slot.paymentDate = dep.dateStr;
+
+          const slotDueDate = openingDateObj
+            ? addMonths(openingDateObj, currentSlot)
+            : null;
+          const isLate =
+            slotDueDate && dep.date
+              ? dep.date.getTime() >
+                slotDueDate.getTime() + 7 * 24 * 60 * 60 * 1000
+              : false;
+
+          if (installmentsCovered > 1 && k < installmentsCovered - 1) {
+            slot.status = 'overdue';
+            overdueCount++;
+          } else if (isLate) {
+            slot.status = 'overdue';
+            overdueCount++;
+          } else {
+            slot.status = 'on-time';
+            onTimeCount++;
+          }
+
+          currentSlot++;
+        }
+      }
+    } else if (openingDateObj) {
+      // Calendar-month allocation when Monthly RD 3-Month or 15-Day non-profit applies:
+      // Ensures missed months earn no interest and total allocated principal === profitEligibleAmount
+      const rawSlotAmounts = new Array<number>(numberOfMonths).fill(0);
+      const slotLatestDates = new Array<string | undefined>(numberOfMonths).fill(undefined);
+
+      for (const dep of inTenureDeposits) {
+        let monthIdx = 0;
+        if (dep.date) {
+          monthIdx =
+            (dep.date.getFullYear() - openingDateObj.getFullYear()) * 12 +
+            (dep.date.getMonth() - openingDateObj.getMonth());
+          monthIdx = Math.max(0, Math.min(numberOfMonths - 1, monthIdx));
+        }
+        rawSlotAmounts[monthIdx] = roundAmount(rawSlotAmounts[monthIdx] + dep.amount);
+        slotLatestDates[monthIdx] = dep.dateStr;
+        if (dep.amount > expectedInstallment * 1.5) {
+          combinedPaymentsDetected++;
+        }
       }
 
-      for (
-        let k = 0;
-        k < installmentsCovered && currentSlot < numberOfMonths;
-        k++
-      ) {
-        const slot = installmentSchedule[currentSlot];
-        slot.allocatedAmount = expectedInstallment;
-        slot.paymentDate = dep.dateStr;
+      // Deduct the Monthly RD non-profit allocation (3-month excess + late final installment)
+      // from the latest months backward so exact eligible principal enters compounding.
+      let remainingDeduction = roundAmount(
+        final3MonthExcessNonProfit + lateFinalInstallmentNonProfit
+      );
 
-        const slotDueDate = openingDateObj
-          ? addMonths(openingDateObj, currentSlot)
-          : null;
-        const isLate =
-          slotDueDate && dep.date
-            ? dep.date.getTime() >
-              slotDueDate.getTime() + 7 * 24 * 60 * 60 * 1000
-            : false;
+      for (let m = numberOfMonths - 1; m >= 0; m--) {
+        const rawAmt = rawSlotAmounts[m];
+        const deduct = Math.min(rawAmt, remainingDeduction);
+        const eligibleForSlot = roundAmount(Math.max(0, rawAmt - deduct));
+        remainingDeduction = roundAmount(Math.max(0, remainingDeduction - deduct));
 
-        if (installmentsCovered > 1 && k < installmentsCovered - 1) {
-          slot.status = 'overdue';
-          overdueCount++;
-        } else if (isLate) {
+        const slot = installmentSchedule[m];
+        slot.allocatedAmount = eligibleForSlot;
+        slot.paymentDate = slotLatestDates[m];
+
+        if (rawAmt <= 0) {
+          slot.status = 'missed';
+        } else if (eligibleForSlot <= 0) {
           slot.status = 'overdue';
           overdueCount++;
         } else {
-          slot.status = 'on-time';
+          slot.status = rawAmt > expectedInstallment ? 'advance' : 'on-time';
           onTimeCount++;
+          currentSlot++;
         }
-
+      }
+    } else {
+      // Fallback when no openingDate is present: cap sequential allocation at profitEligibleAmount
+      let remainingEligible = profitEligibleAmount;
+      for (const dep of inTenureDeposits) {
+        if (remainingEligible <= 0 || currentSlot >= numberOfMonths) break;
+        const alloc = roundAmount(Math.min(dep.amount, remainingEligible));
+        const slot = installmentSchedule[currentSlot];
+        slot.allocatedAmount = alloc;
+        slot.paymentDate = dep.dateStr;
+        slot.status = 'on-time';
+        onTimeCount++;
+        remainingEligible = roundAmount(remainingEligible - alloc);
         currentSlot++;
       }
     }
 
-    const installmentsPaid = currentSlot;
-    const missedCount = Math.max(0, numberOfMonths - installmentsPaid);
+    const installmentsPaid = useCalendarMonthAllocation
+      ? installmentSchedule.filter((s) => s.paymentDate).length
+      : currentSlot;
+    const missedCount = useCalendarMonthAllocation
+      ? missedInstallmentMonths.length
+      : Math.max(0, numberOfMonths - installmentsPaid);
 
-    // Progressive monthly balance accumulation on the allocated installment schedule
+    // Progressive monthly balance accumulation on the allocated eligible installment schedule
     let balance = 0;
     for (let m = 0; m < numberOfMonths; m++) {
       const slot = installmentSchedule[m];
@@ -759,14 +998,39 @@ export function recalculateRDWithRate(
       slot.closingBalance = roundAmount(balance);
     }
 
-    // Include non-profit principal (e.g. over-tenure deposits after maturity)
+    // Add non-profit principal back without interest (3-month excess + late final installment + over-tenure)
     balance += nonProfitAmount;
 
     const rawMaturityAmount = balance;
-    const rawTotalInterest = balance - totalDeposited;
+    const rawTotalInterest = balance - effectiveTotalDeposited;
 
     const totalInterest = roundAmount(rawTotalInterest);
     const maturityAmount = roundAmount(rawMaturityAmount);
+
+    const monthlyNonProfitBreakdown: MonthlyRDNonProfitBreakdown = {
+      applyFinal3MonthRule,
+      monthlyInstallment: roundAmount(expectedInstallment),
+      expectedTotalDeposits,
+      totalActualDeposits: effectiveTotalDeposited,
+      final3MonthsLabel: final3Window ? final3Window.label : 'Final 3 Months',
+      final3MonthsStartDate: final3Window ? formatDate(final3Window.startDate) : '',
+      final3MonthsEndDate: final3Window ? formatDate(final3Window.endDate) : '',
+      requiredFinal3MonthAmount,
+      actualFinal3MonthDeposits,
+      final3MonthExcessNonProfit,
+      finalInstallmentPaymentDate: finalInstallmentDeposit?.dateStr || undefined,
+      finalInstallmentDeadline: lastProfitablePaymentDate
+        ? formatDate(lastProfitablePaymentDate)
+        : undefined,
+      finalInstallmentAmount,
+      isFinalInstallmentLate,
+      lateFinalInstallmentNonProfit,
+      overTenureNonProfit,
+      totalNonProfitAllocation: nonProfitAmount,
+      eligibleRDDeposits: profitEligibleAmount,
+      missedInstallmentMonths,
+      missedInstallmentsCount: missedInstallmentMonths.length,
+    };
 
     // Intermediate calculation logging for complete diagnostic exposure
     const intermediateLog: MonthlyRDCalculationLog = {
@@ -774,7 +1038,7 @@ export function recalculateRDWithRate(
       monthlyInstallment: expectedInstallment,
       annualRate,
       monthlyRate,
-      totalDeposited,
+      totalDeposited: effectiveTotalDeposited,
       profitEligiblePrincipal: profitEligibleAmount,
       nonProfitPrincipal: nonProfitAmount,
       installmentsDue: numberOfMonths,
@@ -799,7 +1063,7 @@ export function recalculateRDWithRate(
       maturityAmount,
       numberOfMonths,
       safeRate,
-      totalDeposited,
+      effectiveTotalDeposited,
       totalInterest
     );
 
@@ -816,7 +1080,11 @@ export function recalculateRDWithRate(
 
       selectedInterestRate: safeRate,
 
-      totalDeposited,
+      applyFinal3MonthRule,
+
+      monthlyNonProfitBreakdown,
+
+      totalDeposited: effectiveTotalDeposited,
 
       profitEligibleAmount,
 
@@ -844,7 +1112,7 @@ export function recalculateRDWithRate(
 
       missedInstallmentsCount: missedCount,
 
-      overTenureDepositsCount: classifiedDeposits.filter((d) => d.isNonProfit).length,
+      overTenureDepositsCount: classifiedDeposits.filter((d) => d.isOverTenure).length,
 
       recordedInterestPaid,
 
@@ -860,16 +1128,15 @@ export function recalculateRDWithRate(
 
       openingDate: authoritativeOpeningDate || data.openingDate,
 
-      // If opening date was configured, maturity date is computed as opening date + tenure
-      maturityDate:
-        data.configuredOpeningDate && maturityDate
-          ? formatDate(maturityDate)
-          : (data.maturityDate || (maturityDate ? formatDate(maturityDate) : data.maturityDate)),
+      maturityDate: maturityDate
+        ? formatDate(maturityDate)
+        : data.maturityDate,
 
       period: `${numberOfMonths} Months`,
 
       configuredMonthlyInstallment: data.configuredMonthlyInstallment,
       configuredOpeningDate: data.configuredOpeningDate,
+      configuredMaturityDate: data.configuredMaturityDate,
       configuredTenureMonths: data.configuredTenureMonths,
       expectedMaturityAmount: data.expectedMaturityAmount,
       expectedMaturityDate: data.expectedMaturityDate,

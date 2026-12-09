@@ -26,14 +26,18 @@ export interface MonthlyRDConfigPayload {
   totalScheduledDeposits: number;
   annualInterestRate: number; // e.g. 12.0
   expectedMaturityDate: string;
+  configuredMaturityDate?: string;
   expectedMaturityAmount: number;
+  applyFinal3MonthRule: boolean;
 }
 
 interface MonthlyInstallmentInputProps {
   initialAmount?: number;
   initialOpeningDate?: string;
+  initialMaturityDate?: string;
   initialTenureMonths?: number;
   initialAnnualRate?: number;
+  initialApplyFinal3MonthRule?: boolean;
   onContinue: (config: MonthlyRDConfigPayload) => void;
   onBack: () => void;
 }
@@ -88,8 +92,10 @@ function parseInputDate(dateStr: string): Date | null {
 export const MonthlyInstallmentInput: React.FC<MonthlyInstallmentInputProps> = ({
   initialAmount = 1000,
   initialOpeningDate,
+  initialMaturityDate,
   initialTenureMonths = 12,
   initialAnnualRate = 12.0,
+  initialApplyFinal3MonthRule = true,
   onContinue,
   onBack,
 }) => {
@@ -112,7 +118,21 @@ export const MonthlyInstallmentInput: React.FC<MonthlyInstallmentInputProps> = (
   // 3. Tenure Period (numeric months: 12, 24, 36)
   const [tenureMonths, setTenureMonths] = useState<number>(initialTenureMonths || 12);
 
-  // 4. Annual Interest Rate (default: 12.0% for Monthly RD)
+  // Optional custom Maturity Date override (defaults to Opening Date + Tenure Months)
+  const [customMaturityIso, setCustomMaturityIso] = useState<string>(() => {
+    if (initialMaturityDate) {
+      const parsed = parseInputDate(initialMaturityDate);
+      if (parsed) return formatLocalDateToISO(parsed);
+    }
+    return '';
+  });
+
+  // 4. Final 3-Month Rule Selection (Default: YES)
+  const [applyFinal3MonthRule, setApplyFinal3MonthRule] = useState<boolean>(
+    initialApplyFinal3MonthRule !== undefined ? initialApplyFinal3MonthRule : true
+  );
+
+  // 5. Annual Interest Rate (default: 12.0% for Monthly RD)
   const [annualRate] = useState<number>(initialAnnualRate || 12.0);
 
   // Parse amount
@@ -123,8 +143,8 @@ export const MonthlyInstallmentInput: React.FC<MonthlyInstallmentInputProps> = (
   const openingDateObj = useMemo(() => parseInputDate(openingDate), [openingDate]);
   const isDateValid = openingDateObj !== null && !isNaN(openingDateObj.getTime());
 
-  // 5. Expected Maturity Date = Opening Date + Selected Tenure Months
-  const maturityDateObj = useMemo(() => {
+  // Auto-calculated Maturity Date = Opening Date + Selected Tenure Months
+  const autoMaturityDateObj = useMemo(() => {
     if (!openingDateObj) return null;
     const targetYear = openingDateObj.getFullYear() + Math.floor((openingDateObj.getMonth() + tenureMonths) / 12);
     const targetMonth = (openingDateObj.getMonth() + tenureMonths) % 12;
@@ -134,6 +154,15 @@ export const MonthlyInstallmentInput: React.FC<MonthlyInstallmentInputProps> = (
     return new Date(targetYear, targetMonth, safeDay);
   }, [openingDateObj, tenureMonths]);
 
+  const maturityDateObj = useMemo(() => {
+    if (customMaturityIso) {
+      const parsed = parseInputDate(customMaturityIso);
+      if (parsed) return parsed;
+    }
+    return autoMaturityDateObj;
+  }, [customMaturityIso, autoMaturityDateObj]);
+
+  const maturityIsoValue = maturityDateObj ? formatLocalDateToISO(maturityDateObj) : '';
   const displayOpeningDate = openingDateObj ? formatDateToDisplay(openingDateObj) : '-';
   const displayMaturityDate = maturityDateObj ? formatDateToDisplay(maturityDateObj) : '-';
 
@@ -210,7 +239,9 @@ export const MonthlyInstallmentInput: React.FC<MonthlyInstallmentInputProps> = (
       totalScheduledDeposits,
       annualInterestRate: annualRate,
       expectedMaturityDate: displayMaturityDate,
+      configuredMaturityDate: displayMaturityDate !== '-' ? displayMaturityDate : undefined,
       expectedMaturityAmount: expectedCalculation.maturityAmount,
+      applyFinal3MonthRule,
     });
   };
 
@@ -288,20 +319,23 @@ export const MonthlyInstallmentInput: React.FC<MonthlyInstallmentInputProps> = (
         </div>
 
         {/* ================================================================= */}
-        {/* 2 & 3. OPENING DATE & TENURE PERIOD                               */}
+        {/* 2, 3 & 4. OPENING DATE, MATURITY DATE & TENURE PERIOD             */}
         {/* ================================================================= */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 pt-2 border-t border-gray-100">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-5 pt-2 border-t border-gray-100">
           {/* Opening Date Field */}
           <div>
             <label htmlFor="monthly-opening-date-input" className="block text-xs font-bold uppercase tracking-wider text-gray-700 mb-2">
-              2. Opening Date (First Installment)
+              2. Starting Date
             </label>
             <div className="relative rounded-2xl shadow-xs">
               <input
                 id="monthly-opening-date-input"
                 type="date"
                 value={openingDate}
-                onChange={handleDateChange}
+                onChange={(e) => {
+                  handleDateChange(e);
+                  setCustomMaturityIso('');
+                }}
                 className={`w-full px-4 py-3 text-base font-semibold rounded-2xl border-2 focus:outline-none focus:ring-4 transition-all ${
                   dateError
                     ? 'border-red-300 focus:border-red-500 focus:ring-red-100 text-red-900'
@@ -310,21 +344,54 @@ export const MonthlyInstallmentInput: React.FC<MonthlyInstallmentInputProps> = (
               />
             </div>
             <p className="mt-1.5 text-[11px] text-gray-500">
-              Authoritative starting date for the Monthly RD installment schedule.
+              First installment / account opening date.
             </p>
             {dateError && <p className="mt-1 text-xs font-semibold text-red-600">{dateError}</p>}
+          </div>
+
+          {/* Maturity Date Field */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <label htmlFor="monthly-maturity-date-input" className="block text-xs font-bold uppercase tracking-wider text-gray-700">
+                3. Maturity Date
+              </label>
+              {customMaturityIso && (
+                <button
+                  type="button"
+                  onClick={() => setCustomMaturityIso('')}
+                  className="text-[10px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                >
+                  Reset auto
+                </button>
+              )}
+            </div>
+            <div className="relative rounded-2xl shadow-xs">
+              <input
+                id="monthly-maturity-date-input"
+                type="date"
+                value={maturityIsoValue}
+                onChange={(e) => setCustomMaturityIso(e.target.value)}
+                className="w-full px-4 py-3 text-base font-semibold rounded-2xl border-2 border-gray-200 focus:border-emerald-500 focus:ring-4 focus:ring-emerald-100 text-gray-900 bg-white transition-all"
+              />
+            </div>
+            <p className="mt-1.5 text-[11px] text-gray-500">
+              Used for Final 3-Month &amp; 15-Day deadline rules.
+            </p>
           </div>
 
           {/* Tenure Period Dropdown */}
           <div>
             <label htmlFor="monthly-tenure-select" className="block text-xs font-bold uppercase tracking-wider text-gray-700 mb-2">
-              3. Tenure Period
+              4. Tenure Period
             </label>
             <div className="relative rounded-2xl shadow-xs">
               <select
                 id="monthly-tenure-select"
                 value={tenureMonths}
-                onChange={handleTenureChange}
+                onChange={(e) => {
+                  handleTenureChange(e);
+                  setCustomMaturityIso('');
+                }}
                 className="w-full px-4 py-3 text-base font-semibold rounded-2xl border-2 border-gray-200 focus:border-emerald-500 focus:ring-4 focus:ring-emerald-100 text-gray-900 bg-white transition-all cursor-pointer"
               >
                 {MONTHLY_TENURE_OPTIONS.map((opt) => (
@@ -335,8 +402,72 @@ export const MonthlyInstallmentInput: React.FC<MonthlyInstallmentInputProps> = (
               </select>
             </div>
             <p className="mt-1.5 text-[11px] text-gray-500">
-              Stored numeric months: {tenureMonths} months ({selectedTenureOption.label}).
+              {tenureMonths} months ({selectedTenureOption.label}).
             </p>
+          </div>
+        </div>
+
+        {/* ================================================================= */}
+        {/* 5. APPLY FINAL 3-MONTH RULE SELECTION (DEFAULT: YES)              */}
+        {/* ================================================================= */}
+        <div className="p-5 rounded-2xl bg-emerald-50/60 border-2 border-emerald-200/80 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <label className="block text-sm font-extrabold text-gray-900">
+                Apply Final 3-Month Rule?
+              </label>
+              <p className="text-xs text-gray-600 mt-0.5">
+                Limit profit-eligible deposits during the final 3 calendar months to{' '}
+                <span className="font-semibold text-emerald-800">
+                  {isAmountValid ? formatCurrency(numericAmount * 3) : 'Monthly Installment × 3'}
+                </span>{' '}
+                (Monthly Installment × 3).
+              </p>
+            </div>
+
+            <div className="inline-flex rounded-xl bg-white p-1 border border-emerald-200 shadow-xs shrink-0" role="radiogroup" aria-label="Apply Final 3-Month Rule?">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={applyFinal3MonthRule}
+                onClick={() => setApplyFinal3MonthRule(true)}
+                className={`px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  applyFinal3MonthRule
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-gray-600 hover:bg-gray-50'
+                }`}
+              >
+                Yes (Default)
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!applyFinal3MonthRule}
+                onClick={() => setApplyFinal3MonthRule(false)}
+                className={`px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  !applyFinal3MonthRule
+                    ? 'bg-slate-800 text-white shadow-xs'
+                    : 'text-gray-600 hover:bg-gray-50'
+                }`}
+              >
+                No
+              </button>
+            </div>
+          </div>
+
+          <div className="text-[11px] text-emerald-900/80 bg-white/80 rounded-xl px-3.5 py-2.5 border border-emerald-100 leading-relaxed">
+            {applyFinal3MonthRule ? (
+              <span>
+                <strong>YES selected:</strong> Excess deposits above Monthly Installment × 3 in the final 3 calendar months before maturity are moved to non-profit (missed earlier installments are not added to the 3-month limit).
+              </span>
+            ) : (
+              <span>
+                <strong>NO selected:</strong> The final 3-month excess limit will not be applied.
+              </span>
+            )}{' '}
+            <span className="text-gray-600">
+              The <strong>Final Installment 15-Day Rule</strong> (payment after Maturity Date − 15 days) is always evaluated separately.
+            </span>
           </div>
         </div>
 

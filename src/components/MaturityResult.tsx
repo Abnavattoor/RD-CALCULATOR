@@ -29,21 +29,29 @@ import {
 interface MaturityResultProps {
   data: RDAccountData;
   onReset: () => void;
+  onToggleFinal90DayRule?: (apply: boolean) => void;
+  onToggleFinal3MonthRule?: (apply: boolean) => void;
 }
 
 export const MaturityResult: React.FC<MaturityResultProps> = ({
   data,
   onReset,
+  onToggleFinal90DayRule,
+  onToggleFinal3MonthRule,
 }) => {
   const [showSchedule, setShowSchedule] = useState(false);
   const [showRollover, setShowRollover] = useState(false);
   const [rolloverMonths, setRolloverMonths] = useState<number>(12);
+  const [exportError, setExportError] = useState<string | null>(null);
   // ========================================================================
   // RD TYPE
   // ========================================================================
 
   const isMonthly = data.rdType === 'Monthly RD';
   const isDaily = data.rdType === 'Daily RD';
+  const applyFinal90DayRule = data.applyFinal90DayRule !== false;
+  const applyFinal3MonthRule = data.applyFinal3MonthRule !== false;
+  const monthlyBreakdown = data.monthlyNonProfitBreakdown;
 
   // ========================================================================
   // INTEREST RATE
@@ -251,16 +259,14 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
 
   const handleDownloadReport = () => {
     try {
+      setExportError(null);
       generateRDReport(data);
     } catch (error) {
       console.error(
         'Failed to generate PDF report:',
         error
       );
-
-      alert(
-        'Unable to generate the PDF report. Please try again.'
-      );
+      setExportError('Unable to generate the PDF report. Please try again.');
     }
   };
 
@@ -270,16 +276,14 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
 
   const handleExportExcel = () => {
     try {
+      setExportError(null);
       generateExcelReport(data);
     } catch (error) {
       console.error(
         'Failed to generate Excel report:',
         error
       );
-
-      alert(
-        'Unable to generate the Excel report. Please try again.'
-      );
+      setExportError('Unable to generate the Excel report. Please try again.');
     }
   };
 
@@ -334,7 +338,7 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
 
             </div>
 
-            {/* RD TYPE + TENURE */}
+            {/* RD TYPE + TENURE + RULE SELECTION */}
 
             <div className="flex flex-wrap items-center gap-2">
 
@@ -354,9 +358,90 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
 
               </span>
 
+              {isDaily && (
+                <div className="inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-800 border border-indigo-200">
+                  <span>90-Day Rule:</span>
+                  {onToggleFinal90DayRule ? (
+                    <div className="inline-flex rounded-md bg-white p-0.5 border border-indigo-200">
+                      <button
+                        type="button"
+                        onClick={() => onToggleFinal90DayRule(true)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-extrabold cursor-pointer transition-colors ${
+                          applyFinal90DayRule
+                            ? 'bg-blue-600 text-white'
+                            : 'text-gray-600 hover:bg-gray-100'
+                        }`}
+                      >
+                        YES
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onToggleFinal90DayRule(false)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-extrabold cursor-pointer transition-colors ${
+                          !applyFinal90DayRule
+                            ? 'bg-slate-800 text-white'
+                            : 'text-gray-600 hover:bg-gray-100'
+                        }`}
+                      >
+                        NO
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="font-mono">{applyFinal90DayRule ? 'YES' : 'NO'}</span>
+                  )}
+                </div>
+              )}
+
+              {isMonthly && (
+                <div className="inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  <span>3-Month Rule:</span>
+                  {onToggleFinal3MonthRule ? (
+                    <div className="inline-flex rounded-md bg-white p-0.5 border border-emerald-200">
+                      <button
+                        type="button"
+                        onClick={() => onToggleFinal3MonthRule(true)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-extrabold cursor-pointer transition-colors ${
+                          applyFinal3MonthRule
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-gray-600 hover:bg-gray-100'
+                        }`}
+                      >
+                        YES
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onToggleFinal3MonthRule(false)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-extrabold cursor-pointer transition-colors ${
+                          !applyFinal3MonthRule
+                            ? 'bg-slate-800 text-white'
+                            : 'text-gray-600 hover:bg-gray-100'
+                        }`}
+                      >
+                        NO
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="font-mono">{applyFinal3MonthRule ? 'YES' : 'NO'}</span>
+                  )}
+                </div>
+              )}
+
             </div>
 
           </div>
+
+          {exportError && (
+            <div className="mt-4 rounded-xl bg-red-50 border border-red-200 px-4 py-2.5 text-xs font-semibold text-red-700 flex items-center justify-between gap-2">
+              <span>{exportError}</span>
+              <button
+                type="button"
+                onClick={() => setExportError(null)}
+                className="text-red-500 hover:text-red-700 font-bold cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
         </div>
 
@@ -597,8 +682,10 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
                 <p className="text-xs text-orange-700 mt-2 leading-relaxed">
 
                   {isDaily
-                    ? 'Excess payment amount not eligible for Daily RD profit.'
-                    : 'Payment made during the 15-day relaxation period is not eligible for Monthly RD profit.'}
+                    ? applyFinal90DayRule
+                      ? 'Final 90-day excess not eligible for Daily RD interest.'
+                      : 'Final 90-day rule is disabled (NO).'
+                    : 'Combined Final 3-Month excess & late final installment non-profit allocation.'}
 
                 </p>
 
@@ -641,68 +728,287 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
         </div>
 
         {/* ==================================================================
-            MONTHLY RD RELAXATION INFORMATION
+            MULTI-DOCUMENT RECONCILIATION SUMMARY (When multiple docs combined)
         ================================================================== */}
 
-        {isMonthly && (
-
+        {data.uploadedDocuments && data.uploadedDocuments.length > 1 && (
           <div className="px-6 sm:px-8 pt-6">
-
-            <div className="rounded-xl bg-orange-50 border border-orange-200 p-5">
-
-              <div className="flex items-start gap-3">
-
-                <div className="w-9 h-9 rounded-lg bg-orange-100 flex items-center justify-center shrink-0">
-
-                  <CalendarDays className="w-4 h-4 text-orange-600" />
-
-                </div>
-
-                <div className="flex-1">
-
-                  <h3 className="text-sm font-bold text-orange-900">
-                    Monthly RD 15-Day Relaxation Rule
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-blue-600" />
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-gray-800">
+                    Combined Documents Summary ({data.uploadedDocuments.length} Sources)
                   </h3>
-
-                  {lastProfitablePaymentDate ? (
-
-                    <p className="text-xs text-orange-800 mt-1.5 leading-relaxed">
-
-                      The last profitable payment date is{' '}
-
-                      <strong>
-                        {lastProfitablePaymentDate}
-                      </strong>
-
-                      . Payments made after this date and within the
-                      15-day period before maturity are accepted, but
-                      that payment becomes Non-Profit and does not earn
-                      Monthly RD profit.
-
-                    </p>
-
-                  ) : (
-
-                    <p className="text-xs text-orange-800 mt-1.5 leading-relaxed">
-
-                      The final Monthly RD installment should be paid
-                      15 days before the maturity date. A payment made
-                      during the final 15-day relaxation period is
-                      accepted but becomes Non-Profit and does not earn
-                      Monthly RD profit.
-
-                    </p>
-
-                  )}
-
                 </div>
-
+                <span className="text-xs font-mono font-bold text-emerald-700">
+                  Combined Total: {formatCurrency(data.totalDeposited)}
+                </span>
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {data.uploadedDocuments.map((doc, idx) => (
+                  <div
+                    key={doc.id}
+                    className="rounded-lg bg-white border border-gray-200 px-3 py-2.5 text-xs"
+                  >
+                    <div className="font-bold text-gray-900 truncate">
+                      Doc {idx + 1}: {doc.fileName}
+                    </div>
+                    <div className="text-[11px] text-gray-500">{doc.originLabel}</div>
+                    <div className="mt-1 flex items-center justify-between font-mono text-[11px]">
+                      <span className="font-bold text-blue-700">
+                        {formatCurrency(doc.totalDeposited)}
+                      </span>
+                      <span className="text-gray-500">{doc.validTransactionCount} txns</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==================================================================
+            MONTHLY RD COMPLETE STRUCTURED RESULT SECTIONS
+            (Account Details, Deposit Summary, Non-Profit Breakdown, Maturity Summary)
+        ================================================================== */}
+
+        {isMonthly && monthlyBreakdown && (
+          <div className="px-6 sm:px-8 pt-7 space-y-5">
+            {/* 1. Account Details + 2. Deposit Summary */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              {/* Account Details */}
+              <div className="rounded-xl border border-gray-200 overflow-hidden bg-white">
+                <div className="px-4 py-3 bg-gray-50 border-b border-gray-200 flex items-center justify-between">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-gray-800">
+                    Account Details
+                  </h3>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-extrabold ${
+                      monthlyBreakdown.applyFinal3MonthRule
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-200 text-slate-800'
+                    }`}
+                  >
+                    Apply Final 3-Month Rule: {monthlyBreakdown.applyFinal3MonthRule ? 'YES' : 'NO'}
+                  </span>
+                </div>
+                <div className="p-4 divide-y divide-gray-100 text-xs">
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Monthly Installment</span>
+                    <span className="font-bold font-mono text-gray-900">
+                      {formatCurrency(monthlyBreakdown.monthlyInstallment)}
+                    </span>
+                  </div>
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Starting Date</span>
+                    <span className="font-bold font-mono text-gray-900">
+                      {data.openingDate || 'Not Specified'}
+                    </span>
+                  </div>
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Maturity Date</span>
+                    <span className="font-bold font-mono text-gray-900">
+                      {data.maturityDate || 'Not Specified'}
+                    </span>
+                  </div>
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Tenure</span>
+                    <span className="font-bold text-gray-900">{data.period || tenureLabel}</span>
+                  </div>
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Interest Rate</span>
+                    <span className="font-bold font-mono text-amber-700">{ratePercent}% p.a.</span>
+                  </div>
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Apply Final 3-Month Rule?</span>
+                    <span className="font-extrabold text-emerald-800">
+                      {monthlyBreakdown.applyFinal3MonthRule ? 'YES' : 'NO'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Deposit Summary */}
+              <div className="rounded-xl border border-gray-200 overflow-hidden bg-white">
+                <div className="px-4 py-3 bg-gray-50 border-b border-gray-200">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-gray-800">
+                    Deposit Summary
+                  </h3>
+                </div>
+                <div className="p-4 divide-y divide-gray-100 text-xs">
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Expected Total Deposits</span>
+                    <span className="font-bold font-mono text-gray-900">
+                      {formatCurrency(monthlyBreakdown.expectedTotalDeposits)}
+                    </span>
+                  </div>
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Total Actual Deposits</span>
+                    <span className="font-bold font-mono text-gray-900">
+                      {formatCurrency(monthlyBreakdown.totalActualDeposits)}
+                    </span>
+                  </div>
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Total Eligible RD Deposits</span>
+                    <span className="font-extrabold font-mono text-blue-700">
+                      {formatCurrency(monthlyBreakdown.eligibleRDDeposits)}
+                    </span>
+                  </div>
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">Missing Installments</span>
+                    <span className="font-bold text-right text-gray-900">
+                      {monthlyBreakdown.missedInstallmentsCount > 0 ? (
+                        <span className="text-rose-700">
+                          {monthlyBreakdown.missedInstallmentsCount} (
+                          {monthlyBreakdown.missedInstallmentMonths.join(', ')})
+                        </span>
+                      ) : (
+                        <span className="text-emerald-700">None (0)</span>
+                      )}
+                    </span>
+                  </div>
+                  <div className="py-2 flex justify-between gap-2">
+                    <span className="text-gray-500">
+                      Actual Deposits During Final 3 Months ({monthlyBreakdown.final3MonthsLabel})
+                    </span>
+                    <span className="font-bold font-mono text-gray-900 shrink-0">
+                      {formatCurrency(monthlyBreakdown.actualFinal3MonthDeposits)}
+                    </span>
+                  </div>
+                </div>
+              </div>
             </div>
 
-          </div>
+            {/* 3. Non-Profit Breakdown (Both Rules Shown Separately) */}
+            <div className="rounded-xl border border-orange-200 overflow-hidden bg-white">
+              <div className="px-5 py-3.5 bg-orange-50/80 border-b border-orange-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-orange-600" />
+                  <h3 className="text-sm font-extrabold text-orange-950">
+                    Non-Profit Breakdown (Evaluated Separately)
+                  </h3>
+                </div>
+                <span className="text-xs font-extrabold font-mono text-orange-800">
+                  Total Non-Profit Allocation: {formatCurrency(monthlyBreakdown.totalNonProfitAllocation)}
+                </span>
+              </div>
 
+              <div className="p-5 grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
+                {/* Rule A: Final 3-Month Excess Rule */}
+                <div className="rounded-xl border border-orange-100 bg-orange-50/30 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-orange-100">
+                    <span className="font-extrabold text-gray-900">
+                      1. Final 3-Month Excess Rule
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        monthlyBreakdown.applyFinal3MonthRule
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-gray-200 text-gray-700'
+                      }`}
+                    >
+                      {monthlyBreakdown.applyFinal3MonthRule ? 'APPLIED (YES)' : 'DISABLED (NO)'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-gray-600">Final 3 Calendar Months</span>
+                    <span className="font-semibold text-gray-900">
+                      {monthlyBreakdown.final3MonthsLabel}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-gray-600">
+                      Required Final 3-Month Amount (Installment × 3)
+                    </span>
+                    <span className="font-mono font-semibold text-gray-900">
+                      {formatCurrency(monthlyBreakdown.requiredFinal3MonthAmount)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-gray-600">Actual Final 3-Month Deposits</span>
+                    <span className="font-mono font-semibold text-gray-900">
+                      {formatCurrency(monthlyBreakdown.actualFinal3MonthDeposits)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2 pt-2 border-t border-orange-100">
+                    <span className="font-bold text-orange-900">
+                      Excess Amount (3-Month Non-Profit)
+                    </span>
+                    <span className="font-mono font-extrabold text-orange-700 text-sm">
+                      {formatCurrency(monthlyBreakdown.final3MonthExcessNonProfit)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Rule B: Final Installment 15-Day Rule */}
+                <div className="rounded-xl border border-orange-100 bg-orange-50/30 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-orange-100">
+                    <span className="font-extrabold text-gray-900">
+                      2. Final Installment 15-Day Rule
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        monthlyBreakdown.isFinalInstallmentLate
+                          ? 'bg-red-100 text-red-800'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      {monthlyBreakdown.isFinalInstallmentLate ? 'LATE PAYMENT' : 'ON TIME'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-gray-600">Final Installment Payment Date</span>
+                    <span className="font-mono font-semibold text-gray-900">
+                      {monthlyBreakdown.finalInstallmentPaymentDate || '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-gray-600">
+                      Final Installment Deadline (Maturity − 15 Days)
+                    </span>
+                    <span className="font-mono font-semibold text-gray-900">
+                      {monthlyBreakdown.finalInstallmentDeadline || lastProfitablePaymentDate || '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-gray-600">Final Installment Amount</span>
+                    <span className="font-mono font-semibold text-gray-900">
+                      {formatCurrency(monthlyBreakdown.finalInstallmentAmount)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2 pt-2 border-t border-orange-100">
+                    <span className="font-bold text-orange-900">
+                      Late Final Installment Non-Profit
+                    </span>
+                    <span className="font-mono font-extrabold text-orange-700 text-sm">
+                      {formatCurrency(monthlyBreakdown.lateFinalInstallmentNonProfit)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {monthlyBreakdown.overTenureNonProfit > 0 && (
+                <div className="px-5 pb-3 text-xs flex items-center justify-between text-orange-800">
+                  <span>Over-Tenure Deposits (Paid after Maturity Date)</span>
+                  <span className="font-mono font-bold">
+                    {formatCurrency(monthlyBreakdown.overTenureNonProfit)}
+                  </span>
+                </div>
+              )}
+
+              <div className="px-5 py-3 bg-orange-50/70 border-t border-orange-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-orange-950">
+                  Total Non-Profit Allocation (3-Month Excess + Late Final Installment
+                  {monthlyBreakdown.overTenureNonProfit > 0 ? ' + Over-Tenure' : ''})
+                </span>
+                <span className="font-mono font-black text-orange-800 text-sm">
+                  {formatCurrency(monthlyBreakdown.totalNonProfitAllocation)}
+                </span>
+              </div>
+            </div>
+          </div>
         )}
 
         {/* ==================================================================
@@ -723,15 +1029,23 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
 
                   <h3 className="text-sm font-bold text-gray-900">
                     {isDaily
-                      ? 'Daily RD 90-Day Non-Profit Adjustment Breakdown'
-                      : 'Maturity Amount Breakdown'}
+                      ? applyFinal90DayRule
+                        ? 'Daily RD 90-Day Non-Profit Adjustment Breakdown'
+                        : 'Daily RD Standard Maturity Breakdown (90-Day Rule: NO)'
+                      : 'Maturity Summary Breakdown'}
                   </h3>
 
                 </div>
 
                 {isDaily && (
-                  <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-blue-100 text-blue-800">
-                    Rounded Y + A Rule
+                  <span
+                    className={`text-xs font-semibold px-2.5 py-1 rounded-md ${
+                      applyFinal90DayRule
+                        ? 'bg-blue-100 text-blue-800'
+                        : 'bg-slate-200 text-slate-800'
+                    }`}
+                  >
+                    {applyFinal90DayRule ? '90-Day Rule: YES (Rounded Y + A)' : '90-Day Rule: NO (Standard)'}
                   </span>
                 )}
 
@@ -807,7 +1121,9 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
                         5. Non-Profit Amount (A)
                       </span>
                       <span className="text-xs text-orange-700">
-                        MAX(0, Actual Deposits in Final 90 Days − Required Amount)
+                        {applyFinal90DayRule
+                          ? 'MAX(0, Actual Deposits in Final 90 Days − Required Amount)'
+                          : 'Final 90-Day Rule is NO — standard Daily RD calculation applied (A = ₹0.00)'}
                       </span>
                     </div>
                     <span className="font-bold font-mono text-orange-700 text-base">
@@ -822,7 +1138,7 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
                         6. Adjusted Principal (X)
                       </span>
                       <span className="text-xs text-gray-500">
-                        Total Actual Deposits − Non-Profit Amount (A)
+                        Total Actual Deposits During RD Period − Non-Profit Amount (A)
                       </span>
                     </div>
                     <span className="font-semibold font-mono text-blue-700">
@@ -894,23 +1210,23 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
 
                 </div>
               ) : (
-                /* Monthly RD breakdown */
+                /* Monthly RD Maturity Summary */
                 <div className="space-y-3 text-sm">
 
-                  {/* TOTAL DEPOSITED */}
+                  {/* TOTAL ACTUAL DEPOSITED */}
                   <div className="flex items-center justify-between gap-4">
                     <span className="text-gray-600">
-                      Total Amount Deposited
+                      Total Actual Deposits
                     </span>
                     <span className="font-semibold font-mono text-gray-900">
                       {formatCurrency(data.totalDeposited)}
                     </span>
                   </div>
 
-                  {/* PROFIT ELIGIBLE */}
+                  {/* ELIGIBLE RD DEPOSITS */}
                   <div className="flex items-center justify-between gap-4">
                     <span className="text-gray-600">
-                      Profit-Eligible Amount
+                      Total Eligible RD Deposits (Interest-Bearing)
                     </span>
                     <span className="font-semibold font-mono text-blue-700">
                       {formatCurrency(profitEligibleAmount)}
@@ -921,7 +1237,7 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
                   {nonProfitAmount > 0 && (
                     <div className="flex items-center justify-between gap-4">
                       <span className="text-orange-700">
-                        Non-Profit Amount
+                        Total Non-Profit Allocation (No Interest)
                       </span>
                       <span className="font-semibold font-mono text-orange-700">
                         {formatCurrency(nonProfitAmount)}
@@ -932,7 +1248,7 @@ export const MaturityResult: React.FC<MaturityResultProps> = ({
                   {/* TOTAL INTEREST */}
                   <div className="flex items-center justify-between gap-4">
                     <span className="text-gray-600">
-                      Total Interest Earned
+                      Total Interest Earned (On Eligible Deposits Only)
                     </span>
                     <span className="font-semibold font-mono text-emerald-700">
                       + {formatCurrency(data.totalInterest)}

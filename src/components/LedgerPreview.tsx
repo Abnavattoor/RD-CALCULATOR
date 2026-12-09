@@ -84,6 +84,14 @@ export const LedgerPreview: React.FC<LedgerPreviewProps> = ({
     [transactions]
   );
 
+  const hasSourceDocumentColumn = useMemo(
+    () =>
+      transactions.some(
+        (row) => Boolean(row.sourceDocumentName || row.sourceDocumentType)
+      ),
+    [transactions]
+  );
+
   // ========================================================================
   // FILTER + SEARCH
   // ========================================================================
@@ -135,6 +143,12 @@ export const LedgerPreview: React.FC<LedgerPreviewProps> = ({
           .toLowerCase()
           .includes(query) ||
         String(row.intPaid ?? '')
+          .toLowerCase()
+          .includes(query) ||
+        String(row.sourceDocumentName ?? '')
+          .toLowerCase()
+          .includes(query) ||
+        String(row.sourceDocumentType ?? '')
           .toLowerCase()
           .includes(query)
       );
@@ -206,6 +220,7 @@ export const LedgerPreview: React.FC<LedgerPreviewProps> = ({
 
   const columnCount =
     4 +
+    (hasSourceDocumentColumn ? 1 : 0) +
     (hasDebitColumn ? 1 : 0) +
     (hasBalanceColumn ? 1 : 0) +
     (hasIntPaidColumn ? 1 : 0);
@@ -495,6 +510,12 @@ export const LedgerPreview: React.FC<LedgerPreviewProps> = ({
                   Date
                 </th>
 
+                {hasSourceDocumentColumn && (
+                  <th className="py-3 px-3.5 font-bold text-indigo-700 uppercase tracking-wider w-44 whitespace-nowrap">
+                    Source Document
+                  </th>
+                )}
+
                 <th className="py-3 px-3.5 font-bold text-gray-700 uppercase tracking-wider min-w-[260px]">
                   Particulars
                 </th>
@@ -648,6 +669,24 @@ export const LedgerPreview: React.FC<LedgerPreviewProps> = ({
                       {row.date || '-'}
 
                     </td>
+
+                    {/* SOURCE DOCUMENT */}
+
+                    {hasSourceDocumentColumn && (
+                      <td className="py-3 px-3.5 max-w-[180px]">
+                        <div
+                          className="text-[11px] font-semibold text-indigo-800 truncate"
+                          title={row.sourceDocumentName || ''}
+                        >
+                          {row.sourceDocumentName || '-'}
+                        </div>
+                        {row.sourceDocumentType && (
+                          <div className="text-[10px] text-gray-400 truncate">
+                            {row.sourceDocumentType}
+                          </div>
+                        )}
+                      </td>
+                    )}
 
                     {/* PARTICULARS */}
 

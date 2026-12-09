@@ -1,11 +1,16 @@
 import React from 'react';
-import { Calculator } from 'lucide-react';
+import { Calculator, History } from 'lucide-react';
 
 interface HeaderProps {
   hasData?: boolean;
+  historyCount?: number;
+  onOpenHistory?: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = () => {
+export const Header: React.FC<HeaderProps> = ({
+  historyCount = 0,
+  onOpenHistory,
+}) => {
   return (
     <header className="bg-white border-b border-gray-200 px-6 sm:px-8 py-5 flex items-center justify-between shrink-0">
       <div className="flex items-center gap-3.5">
@@ -21,6 +26,23 @@ export const Header: React.FC<HeaderProps> = () => {
           </p>
         </div>
       </div>
+
+      {onOpenHistory && (
+        <button
+          type="button"
+          onClick={onOpenHistory}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-gray-200 bg-gray-50 hover:bg-gray-100 text-xs font-bold text-gray-700 transition-colors cursor-pointer"
+        >
+          <History className="w-4 h-4 text-blue-600" />
+          <span className="hidden sm:inline">Calculation History</span>
+          {historyCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded-md bg-blue-100 text-blue-800 text-[10px] font-extrabold font-mono">
+              {historyCount}
+            </span>
+          )}
+        </button>
+      )}
     </header>
   );
 };
+

@@ -3,14 +3,30 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 
-import { RDAccountData, RDParseError } from './types';
+import {
+  RDAccountData,
+  RDParseError,
+  UploadedDocumentSource,
+  CalculationHistoryRecord,
+} from './types';
 
 import { selectDaySheetCustomer, RDValidationError } from './utils/excelParser';
 import { recalculateRDWithRate } from './utils/rdCalculator';
 import { getDefaultRateForDuration } from './utils/rdInterestCalculator';
 import { processMultiFormatDocument } from './utils/adapters/documentProcessor';
+import {
+  createTaggedDocumentBundle,
+  mergeDocumentIntoLedger,
+  isEligibleDepositRow,
+} from './utils/ledgerReconciliation';
+import {
+  loadCalculationHistory,
+  saveCalculationToHistory,
+  deleteCalculationHistoryRecord,
+  clearCalculationHistory,
+} from './utils/calculationHistory';
 
 import { Header } from './components/Header';
 import { UploadSection } from './components/UploadSection';
@@ -23,7 +39,11 @@ import { PreClosureCalculator } from './components/PreClosureCalculator';
 import { DailyRDInterestCalculator } from './components/DailyRDInterestCalculator';
 import { DailyInstallmentInput, DailyRDConfigPayload } from './components/DailyInstallmentInput';
 import { MonthlyInstallmentInput, MonthlyRDConfigPayload } from './components/MonthlyInstallmentInput';
-import { DocumentVerificationScreen } from './components/DocumentVerificationScreen';
+import {
+  DocumentVerificationScreen,
+  VerificationRuleOptions,
+} from './components/DocumentVerificationScreen';
+import { CalculationHistoryModal } from './components/CalculationHistoryModal';
 import { RDDocumentProcessingError } from './utils/imageParser';
 
 import {
@@ -65,13 +85,32 @@ export default function App() {
   // Monthly RD Configuration state
   const [contractualMonthlyInstallment, setContractualMonthlyInstallment] = useState<number>(1000);
   const [monthlyOpeningDate, setMonthlyOpeningDate] = useState<string>('24-10-2025');
+  const [monthlyConfiguredMaturityDate, setMonthlyConfiguredMaturityDate] = useState<string>('');
   const [monthlyTenureMonths, setMonthlyTenureMonths] = useState<number>(12);
   const [monthlyExpectedMaturityAmount, setMonthlyExpectedMaturityAmount] = useState<number>(0);
   const [monthlyExpectedMaturityDate, setMonthlyExpectedMaturityDate] = useState<string>('');
   const [isConfiguringMonthlyInstallment, setIsConfiguringMonthlyInstallment] = useState<boolean>(false);
 
+  // Rule selections (Defaults: YES for both Daily 90-day and Monthly 3-month rules)
+  const [applyFinal90DayRule, setApplyFinal90DayRule] = useState<boolean>(true);
+  const [applyFinal3MonthRule, setApplyFinal3MonthRule] = useState<boolean>(true);
+
+  // Multi-document reconciliation state
+  const [uploadedDocuments, setUploadedDocuments] = useState<UploadedDocumentSource[]>([]);
+  const [isUploadingAdditional, setIsUploadingAdditional] = useState<boolean>(false);
+  const [additionalUploadStatus, setAdditionalUploadStatus] = useState<string>('');
+  const [additionalUploadError, setAdditionalUploadError] = useState<string | null>(null);
+
+  // Calculation history (localStorage)
+  const [historyRecords, setHistoryRecords] = useState<CalculationHistoryRecord[]>([]);
+  const [isHistoryOpen, setIsHistoryOpen] = useState<boolean>(false);
+
   const [selectedInterestRate, setSelectedInterestRate] = useState<number>(12);
   const [calculationMode, setCalculationMode] = useState<CalculationMode | null>(null);
+
+  useEffect(() => {
+    setHistoryRecords(loadCalculationHistory());
+  }, []);
 
   // ===========================================================================
   // CALCULATOR SELECTION
@@ -82,6 +121,8 @@ export default function App() {
     setSelectedRDType(null);
     setAccountData(null);
     setExtractedAccountData(null);
+    setUploadedDocuments([]);
+    setAdditionalUploadError(null);
     setIsVerifying(false);
     setIsConfiguringDailyInstallment(false);
     setIsConfiguringMonthlyInstallment(false);
@@ -89,12 +130,15 @@ export default function App() {
     setContractualMonthlyInstallment(1000);
     setDailyOpeningDate('24-10-2025');
     setMonthlyOpeningDate('24-10-2025');
+    setMonthlyConfiguredMaturityDate('');
     setDailyTenureDays(365);
     setMonthlyTenureMonths(12);
     setDailyExpectedMaturityAmount(0);
     setMonthlyExpectedMaturityAmount(0);
     setDailyExpectedMaturityDate('');
     setMonthlyExpectedMaturityDate('');
+    setApplyFinal90DayRule(true);
+    setApplyFinal3MonthRule(true);
     setError(null);
     setSelectedInterestRate(12);
   };
@@ -131,15 +175,17 @@ export default function App() {
   const handleMonthlyInstallmentContinue = (config: MonthlyRDConfigPayload) => {
     setContractualMonthlyInstallment(config.installmentAmount);
     setMonthlyOpeningDate(config.displayOpeningDate);
+    setMonthlyConfiguredMaturityDate(config.configuredMaturityDate || config.expectedMaturityDate);
     setMonthlyTenureMonths(config.tenureMonths);
     setSelectedInterestRate(config.annualInterestRate);
     setMonthlyExpectedMaturityAmount(config.expectedMaturityAmount);
     setMonthlyExpectedMaturityDate(config.expectedMaturityDate);
+    setApplyFinal3MonthRule(config.applyFinal3MonthRule);
     setIsConfiguringMonthlyInstallment(false);
   };
 
   // ===========================================================================
-  // INTEREST RATE SELECTION
+  // INTEREST RATE & RULE SELECTION ON RESULT SCREEN
   // ===========================================================================
 
   const handleInterestRateChange = (rate: number) => {
@@ -149,6 +195,30 @@ export default function App() {
       if (!currentData) return null;
       return recalculateRDWithRate(currentData, rate);
     });
+  };
+
+  const handleToggleFinal90DayRule = (apply: boolean) => {
+    setApplyFinal90DayRule(apply);
+    if (!accountData || accountData.rdType !== 'Daily RD') return;
+    const updated = recalculateRDWithRate(
+      { ...accountData, applyFinal90DayRule: apply },
+      selectedInterestRate || accountData.selectedInterestRate || 12
+    );
+    setAccountData(updated);
+    saveCalculationToHistory(updated);
+    setHistoryRecords(loadCalculationHistory());
+  };
+
+  const handleToggleFinal3MonthRule = (apply: boolean) => {
+    setApplyFinal3MonthRule(apply);
+    if (!accountData || accountData.rdType !== 'Monthly RD') return;
+    const updated = recalculateRDWithRate(
+      { ...accountData, applyFinal3MonthRule: apply },
+      selectedInterestRate || accountData.selectedInterestRate || 12
+    );
+    setAccountData(updated);
+    saveCalculationToHistory(updated);
+    setHistoryRecords(loadCalculationHistory());
   };
 
   const handleSelectCustomer = (customerKey: string) => {
@@ -220,13 +290,36 @@ export default function App() {
         );
       }
 
-      // Store extracted data and move to verification screen
-      setExtractedAccountData(parsedData);
+      // Tag transactions with source document metadata for multi-document reconciliation
+      const { documentSource, taggedTransactions } = createTaggedDocumentBundle(
+        parsedData,
+        1
+      );
+
+      const taggedData: RDAccountData = {
+        ...parsedData,
+        transactions: taggedTransactions,
+        uploadedDocuments: [documentSource],
+        configuredMaturityDate: isMonthly
+          ? (monthlyConfiguredMaturityDate || monthlyExpectedMaturityDate || parsedData.maturityDate)
+          : (dailyExpectedMaturityDate || parsedData.maturityDate),
+        maturityDate: isMonthly
+          ? (monthlyConfiguredMaturityDate || monthlyExpectedMaturityDate || parsedData.maturityDate)
+          : (dailyExpectedMaturityDate || parsedData.maturityDate),
+        applyFinal90DayRule: !isMonthly ? applyFinal90DayRule : undefined,
+        applyFinal3MonthRule: isMonthly ? applyFinal3MonthRule : undefined,
+      };
+
+      // Store extracted data and move to verification & reconciliation screen
+      setUploadedDocuments([documentSource]);
+      setExtractedAccountData(taggedData);
+      setAdditionalUploadError(null);
       setIsVerifying(true);
       setError(null);
     } catch (err: unknown) {
       setAccountData(null);
       setExtractedAccountData(null);
+      setUploadedDocuments([]);
       setIsVerifying(false);
 
       if (err instanceof RDDocumentProcessingError) {
@@ -271,20 +364,125 @@ export default function App() {
   };
 
   // ===========================================================================
+  // UPLOAD ADDITIONAL DOCUMENT WITHOUT RESTARTING CONFIGURATION
+  // ===========================================================================
+
+  const handleUploadAdditionalDocument = async (file: File, originLabel?: string) => {
+    if (!extractedAccountData || !selectedRDType || isUploadingAdditional) return;
+
+    setIsUploadingAdditional(true);
+    setAdditionalUploadStatus('Reading additional document...');
+    setAdditionalUploadError(null);
+
+    try {
+      const isMonthly = selectedRDType === 'Monthly RD';
+      const parsedNewDoc = await processMultiFormatDocument(file, {
+        rdType: selectedRDType,
+        contractualDailyInstallment: !isMonthly ? contractualDailyInstallment : undefined,
+        contractualMonthlyInstallment: isMonthly ? contractualMonthlyInstallment : undefined,
+        openingDate: isMonthly ? monthlyOpeningDate : dailyOpeningDate,
+        tenureDays: !isMonthly ? dailyTenureDays : undefined,
+        tenureMonths: isMonthly ? monthlyTenureMonths : undefined,
+        annualInterestRate: selectedInterestRate,
+        expectedMaturityAmount: isMonthly ? monthlyExpectedMaturityAmount : dailyExpectedMaturityAmount,
+        expectedMaturityDate: isMonthly ? monthlyExpectedMaturityDate : dailyExpectedMaturityDate,
+        onStatusUpdate: (msg) => setAdditionalUploadStatus(msg),
+      });
+
+      if (
+        parsedNewDoc.rdType &&
+        (parsedNewDoc.rdType === 'Daily RD' || parsedNewDoc.rdType === 'Monthly RD') &&
+        parsedNewDoc.rdType !== selectedRDType
+      ) {
+        throw new Error(
+          `Uploaded additional document appears to be ${parsedNewDoc.rdType}, which does not match your active ${selectedRDType} configuration.`
+        );
+      }
+
+      const { documents, transactions } = mergeDocumentIntoLedger(
+        uploadedDocuments,
+        extractedAccountData.transactions || [],
+        parsedNewDoc,
+        originLabel
+      );
+
+      const validRows = transactions.filter(isEligibleDepositRow);
+      const combinedTotal =
+        Math.round(
+          (validRows.reduce((s, t) => s + (Number(t.receiptCredit) || 0), 0) + Number.EPSILON) * 100
+        ) / 100;
+
+      const mergedWarnings = [
+        ...(extractedAccountData.extractionWarnings || []),
+        ...(parsedNewDoc.extractionWarnings || []),
+      ];
+
+      setUploadedDocuments(documents);
+      setExtractedAccountData({
+        ...extractedAccountData,
+        fileName: documents.map((d) => d.fileName).join(' + '),
+        transactions,
+        totalDeposited: combinedTotal,
+        validTransactionCount: validRows.length,
+        uploadedDocuments: documents,
+        extractionWarnings: mergedWarnings.length > 0 ? mergedWarnings : undefined,
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to process the additional document. Please try another file.';
+      setAdditionalUploadError(msg);
+    } finally {
+      setIsUploadingAdditional(false);
+      setAdditionalUploadStatus('');
+    }
+  };
+
+  const handleRemoveDocument = (docId: string) => {
+    if (!extractedAccountData) return;
+    const remainingDocs = uploadedDocuments.filter((d) => d.id !== docId);
+    if (remainingDocs.length === 0) return;
+
+    const remainingTxns = (extractedAccountData.transactions || [])
+      .filter((tx) => tx.sourceDocumentId !== docId)
+      .map((tx, idx) => ({ ...tx, rowNum: idx + 1 }));
+
+    const validRows = remainingTxns.filter(isEligibleDepositRow);
+    const combinedTotal =
+      Math.round(
+        (validRows.reduce((s, t) => s + (Number(t.receiptCredit) || 0), 0) + Number.EPSILON) * 100
+      ) / 100;
+
+    setUploadedDocuments(remainingDocs);
+    setExtractedAccountData({
+      ...extractedAccountData,
+      fileName: remainingDocs.map((d) => d.fileName).join(' + '),
+      transactions: remainingTxns,
+      totalDeposited: combinedTotal,
+      validTransactionCount: validRows.length,
+      uploadedDocuments: remainingDocs,
+    });
+  };
+
+  // ===========================================================================
   // CONFIRM VERIFICATION & CALCULATE MATURITY
   // ===========================================================================
 
   const handleConfirmVerification = (
     verifiedData: RDAccountData,
-    confirmedInstallment: number
+    confirmedInstallment: number,
+    options: VerificationRuleOptions
   ) => {
     const isDaily = verifiedData.rdType === 'Daily RD';
     const isMonthly = verifiedData.rdType === 'Monthly RD';
 
     if (isDaily) {
       setContractualDailyInstallment(confirmedInstallment);
+      setApplyFinal90DayRule(options.applyFinal90DayRule);
     } else if (isMonthly) {
       setContractualMonthlyInstallment(confirmedInstallment);
+      setApplyFinal3MonthRule(options.applyFinal3MonthRule);
     }
 
     const initialRate =
@@ -301,15 +499,17 @@ export default function App() {
       configuredDailyInstallment: isDaily ? confirmedInstallment : undefined,
       configuredMonthlyInstallment: isMonthly ? confirmedInstallment : undefined,
       openingDate: isDaily
-        ? (dailyOpeningDate || verifiedData.openingDate)
+        ? (verifiedData.openingDate || dailyOpeningDate)
         : isMonthly
-        ? (monthlyOpeningDate || verifiedData.openingDate)
+        ? (verifiedData.openingDate || monthlyOpeningDate)
         : verifiedData.openingDate,
       configuredOpeningDate: isDaily
-        ? dailyOpeningDate
+        ? (verifiedData.openingDate || dailyOpeningDate)
         : isMonthly
-        ? monthlyOpeningDate
+        ? (verifiedData.openingDate || monthlyOpeningDate)
         : verifiedData.configuredOpeningDate,
+      configuredMaturityDate: verifiedData.maturityDate
+        || (isMonthly ? (monthlyConfiguredMaturityDate || monthlyExpectedMaturityDate) : dailyExpectedMaturityDate),
       tenureDays: isDaily
         ? (dailyTenureDays || verifiedData.tenureDays || 365)
         : verifiedData.tenureDays,
@@ -324,13 +524,17 @@ export default function App() {
         ? monthlyExpectedMaturityAmount
         : verifiedData.expectedMaturityAmount,
       expectedMaturityDate: isDaily
-        ? dailyExpectedMaturityDate
+        ? (verifiedData.maturityDate || dailyExpectedMaturityDate)
         : isMonthly
-        ? monthlyExpectedMaturityDate
+        ? (verifiedData.maturityDate || monthlyExpectedMaturityDate)
         : verifiedData.expectedMaturityDate,
       dailySchemeAmount: isDaily
         ? confirmedInstallment
         : verifiedData.dailySchemeAmount,
+      applyFinal90DayRule: isDaily ? options.applyFinal90DayRule : undefined,
+      applyFinal3MonthRule: isMonthly ? options.applyFinal3MonthRule : undefined,
+      uploadedDocuments: options.uploadedDocuments,
+      reconciliationSummary: options.reconciliationSummary,
     };
 
     const calculated = recalculateRDWithRate(preparedData, initialRate);
@@ -338,11 +542,50 @@ export default function App() {
     setAccountData(calculated);
     setIsVerifying(false);
     setError(null);
+
+    if (calculationMode === 'Maturity') {
+      saveCalculationToHistory(calculated);
+      setHistoryRecords(loadCalculationHistory());
+    }
   };
 
   const handleCancelVerification = () => {
     setIsVerifying(false);
     setExtractedAccountData(null);
+    setUploadedDocuments([]);
+    setAdditionalUploadError(null);
+  };
+
+  // ===========================================================================
+  // CALCULATION HISTORY HANDLERS
+  // ===========================================================================
+
+  const handleLoadHistoryRecord = (record: CalculationHistoryRecord) => {
+    const snap = record.accountSnapshot;
+    setCalculationMode('Maturity');
+    setSelectedRDType(snap.rdType === 'Monthly RD' ? 'Monthly RD' : 'Daily RD');
+    setSelectedInterestRate(record.annualInterestRate || 12);
+    if (snap.rdType === 'Daily RD') {
+      setApplyFinal90DayRule(snap.applyFinal90DayRule !== false);
+    } else {
+      setApplyFinal3MonthRule(snap.applyFinal3MonthRule !== false);
+    }
+    setAccountData(snap);
+    setExtractedAccountData(null);
+    setIsVerifying(false);
+    setIsConfiguringDailyInstallment(false);
+    setIsConfiguringMonthlyInstallment(false);
+    setIsHistoryOpen(false);
+    setError(null);
+  };
+
+  const handleDeleteHistoryRecord = (id: string) => {
+    setHistoryRecords(deleteCalculationHistoryRecord(id));
+  };
+
+  const handleClearHistory = () => {
+    clearCalculationHistory();
+    setHistoryRecords([]);
   };
 
   // ===========================================================================
@@ -352,6 +595,8 @@ export default function App() {
   const handleReset = () => {
     setAccountData(null);
     setExtractedAccountData(null);
+    setUploadedDocuments([]);
+    setAdditionalUploadError(null);
     setIsVerifying(false);
     setIsConfiguringDailyInstallment(false);
     setIsConfiguringMonthlyInstallment(false);
@@ -359,12 +604,15 @@ export default function App() {
     setContractualMonthlyInstallment(1000);
     setDailyOpeningDate('24-10-2025');
     setMonthlyOpeningDate('24-10-2025');
+    setMonthlyConfiguredMaturityDate('');
     setDailyTenureDays(365);
     setMonthlyTenureMonths(12);
     setDailyExpectedMaturityAmount(0);
     setMonthlyExpectedMaturityAmount(0);
     setDailyExpectedMaturityDate('');
     setMonthlyExpectedMaturityDate('');
+    setApplyFinal90DayRule(true);
+    setApplyFinal3MonthRule(true);
     setError(null);
     setSelectedRDType(null);
     setSelectedInterestRate(12);
@@ -694,8 +942,10 @@ export default function App() {
               <MonthlyInstallmentInput
                 initialAmount={contractualMonthlyInstallment}
                 initialOpeningDate={monthlyOpeningDate}
+                initialMaturityDate={monthlyConfiguredMaturityDate}
                 initialTenureMonths={monthlyTenureMonths}
                 initialAnnualRate={selectedInterestRate}
+                initialApplyFinal3MonthRule={applyFinal3MonthRule}
                 onContinue={handleMonthlyInstallmentContinue}
                 onBack={() => {
                   setSelectedRDType(null);
@@ -823,7 +1073,10 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900 flex flex-col font-sans">
-      <Header />
+      <Header
+        historyCount={historyRecords.length}
+        onOpenHistory={() => setIsHistoryOpen(true)}
+      />
 
       <main className="flex-1 pb-16">
         {/* ERROR ALERT */}
@@ -897,7 +1150,7 @@ export default function App() {
           <DailyRDInterestCalculator onBackToCalculators={handleReset} />
         )}
 
-        {/* VERIFICATION SCREEN (Before final maturity / pre-closure calculation) */}
+        {/* VERIFICATION & RECONCILIATION SCREEN (Before final maturity / pre-closure calculation) */}
         {calculationMode !== 'Daily-Interest' && isVerifying && extractedAccountData && (
           <DocumentVerificationScreen
             data={extractedAccountData}
@@ -906,6 +1159,15 @@ export default function App() {
                 ? contractualMonthlyInstallment
                 : contractualDailyInstallment
             }
+            calculationMode={calculationMode}
+            uploadedDocuments={uploadedDocuments}
+            initialApplyFinal90DayRule={applyFinal90DayRule}
+            initialApplyFinal3MonthRule={applyFinal3MonthRule}
+            isUploadingAdditional={isUploadingAdditional}
+            additionalUploadStatus={additionalUploadStatus}
+            additionalUploadError={additionalUploadError}
+            onUploadAdditionalDocument={handleUploadAdditionalDocument}
+            onRemoveDocument={handleRemoveDocument}
             onConfirmAndCalculate={handleConfirmVerification}
             onSelectCustomer={handleSelectCustomer}
             onCancel={handleCancelVerification}
@@ -941,7 +1203,12 @@ export default function App() {
 
                 <LedgerPreview transactions={accountData.transactions} />
 
-                <MaturityResult data={accountData} onReset={handleReset} />
+                <MaturityResult
+                  data={accountData}
+                  onReset={handleReset}
+                  onToggleFinal90DayRule={handleToggleFinal90DayRule}
+                  onToggleFinal3MonthRule={handleToggleFinal3MonthRule}
+                />
               </div>
             ) : (
               <PreClosureCalculator data={accountData} onReset={handleReset} />
@@ -949,6 +1216,16 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* SAVED CALCULATION HISTORY MODAL */}
+      <CalculationHistoryModal
+        isOpen={isHistoryOpen}
+        records={historyRecords}
+        onClose={() => setIsHistoryOpen(false)}
+        onLoadRecord={handleLoadHistoryRecord}
+        onDeleteRecord={handleDeleteHistoryRecord}
+        onClearAll={handleClearHistory}
+      />
 
       {/* FOOTER */}
       <footer className="border-t border-gray-200 bg-white py-4 text-center text-xs text-gray-500 shrink-0">

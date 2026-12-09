@@ -31,6 +31,81 @@ export interface LedgerTransactionRow {
   validationStatus?: 'Valid' | 'Uncertain' | 'Excluded';
   originalValues?: Record<string, any>;
   uncertainFieldWarnings?: string[];
+
+  // Multi-document combined ledger tracking
+  entryId?: string;
+  sourceDocumentId?: string;
+  sourceDocumentName?: string;
+  sourceDocumentType?: string;
+}
+
+export interface UploadedDocumentSource {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  format: 'Excel' | 'PDF' | 'Image';
+  originLabel: string;
+  category?: string;
+  uploadedAt: string;
+  transactionCount: number;
+  validTransactionCount: number;
+  totalDeposited: number;
+  firstTransactionDate?: string;
+  lastTransactionDate?: string;
+}
+
+export interface SuspectedDuplicateGroup {
+  groupId: string;
+  reason: string;
+  date: string;
+  amount: number;
+  entryIds: string[];
+}
+
+export type ReconciliationStatus =
+  | 'matched'
+  | 'insufficient'
+  | 'excess'
+  | 'confirmed_with_shortage';
+
+export interface ReconciliationSummary {
+  documents: UploadedDocumentSource[];
+  combinedDepositTotal: number;
+  expectedPayableAmount: number;
+  difference: number;
+  shortageAmount: number;
+  excessAmount: number;
+  totalTransactionCount: number;
+  validTransactionCount: number;
+  status: ReconciliationStatus;
+  isReconciled: boolean;
+  suspectedDuplicateGroupsCount: number;
+  duplicatesReviewed: boolean;
+  firstTransactionDate?: string;
+  lastTransactionDate?: string;
+}
+
+export interface MonthlyRDNonProfitBreakdown {
+  applyFinal3MonthRule: boolean;
+  monthlyInstallment: number;
+  expectedTotalDeposits: number;
+  totalActualDeposits: number;
+  final3MonthsLabel: string;
+  final3MonthsStartDate: string;
+  final3MonthsEndDate: string;
+  requiredFinal3MonthAmount: number;
+  actualFinal3MonthDeposits: number;
+  final3MonthExcessNonProfit: number;
+  finalInstallmentPaymentDate?: string;
+  finalInstallmentDeadline?: string;
+  finalInstallmentAmount: number;
+  isFinalInstallmentLate: boolean;
+  lateFinalInstallmentNonProfit: number;
+  overTenureNonProfit: number;
+  totalNonProfitAllocation: number;
+  eligibleRDDeposits: number;
+  missedInstallmentMonths: string[];
+  missedInstallmentsCount: number;
 }
 
 export interface MonthlyRDInstallmentPeriod {
@@ -152,11 +227,19 @@ export interface RDAccountData {
   configuredDailyInstallment?: number;
   configuredMonthlyInstallment?: number;
   configuredOpeningDate?: string;
+  configuredMaturityDate?: string;
   configuredTenureDays?: number;
   configuredTenureMonths?: number;
   configuredAnnualRate?: number;
   expectedMaturityAmount?: number;
   expectedMaturityDate?: string;
+
+  // Rule selections & reconciliation metadata
+  applyFinal90DayRule?: boolean;
+  applyFinal3MonthRule?: boolean;
+  uploadedDocuments?: UploadedDocumentSource[];
+  reconciliationSummary?: ReconciliationSummary;
+  monthlyNonProfitBreakdown?: MonthlyRDNonProfitBreakdown;
 
   // Day Sheet fields
   isDaySheet?: boolean;
@@ -190,9 +273,31 @@ export interface DailyRD90DayAdjustmentDetails {
   finalMaturityAmount: number; // Rounded Y + A (e.g. 38338)
   totalInterest: number; // Interest portion (e.g. 1838)
   dailyInstallment: number;
+  applyFinal90DayRule?: boolean;
   firstInstallmentDate?: string;
   maturityDate?: string;
   periodStartDate?: string;
+}
+
+export interface CalculationHistoryRecord {
+  id: string;
+  savedAt: string;
+  rdType: RDType;
+  customerName: string;
+  accountNumber: string;
+  openingDate?: string;
+  maturityDate?: string;
+  period?: string;
+  annualInterestRate: number;
+  applyFinal90DayRule?: boolean;
+  applyFinal3MonthRule?: boolean;
+  totalDeposited: number;
+  profitEligibleAmount: number;
+  nonProfitAmount: number;
+  totalInterest: number;
+  maturityAmount: number;
+  documentSources: string[];
+  accountSnapshot: RDAccountData;
 }
 
 export interface DaySheetCustomer {

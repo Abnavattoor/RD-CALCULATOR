@@ -92,6 +92,16 @@ export const generateRDReport = (data: RDAccountData) => {
       ['RD Type', rdType, 'Period', period],
       ['Opening Date', openingDate, 'Maturity Date', maturityDate],
       ['Interest Rate', interestRate, 'Transactions', String(accountData.validTransactionCount || transactions.length)],
+      [
+        isMonthly ? 'Apply Final 3-Month Rule?' : 'Apply Final 90-Day Rule?',
+        isMonthly
+          ? (accountData.applyFinal3MonthRule === false ? 'NO' : 'YES')
+          : (accountData.applyFinal90DayRule === false ? 'NO' : 'YES'),
+        'Document Sources',
+        accountData.uploadedDocuments?.length
+          ? `${accountData.uploadedDocuments.length} document(s)`
+          : (accountData.fileName || '1 document'),
+      ],
     ],
   });
 
@@ -106,27 +116,65 @@ export const generateRDReport = (data: RDAccountData) => {
   doc.setFont('helvetica', 'bold');
   doc.text('Financial Summary', 14, financialStartY);
 
+  const eligibleAmount = Number(
+    accountData.profitEligibleAmount ?? Math.max(0, totalDeposited - Number(accountData.nonProfitAmount || 0))
+  );
+  const nonProfitAmount = Number(accountData.nonProfitAmount || 0);
+
   autoTable(doc, {
     startY: financialStartY + 5,
     theme: 'grid',
     styles: {
-      fontSize: 10,
-      cellPadding: 4,
+      fontSize: 9,
+      cellPadding: 3.5,
     },
     headStyles: {
       fontStyle: 'bold',
     },
     head: [
-      ['Total Deposited', 'Total Interest', 'Maturity Amount'],
+      ['Total Deposited', 'Eligible RD Deposits', 'Non-Profit Allocation', 'Total Interest', 'Maturity Amount'],
     ],
     body: [
       [
         `Rs. ${formatCurrency(totalDeposited).replace('₹', '')}`,
+        `Rs. ${formatCurrency(eligibleAmount).replace('₹', '')}`,
+        `Rs. ${formatCurrency(nonProfitAmount).replace('₹', '')}`,
         `Rs. ${formatCurrency(totalInterest).replace('₹', '')}`,
         `Rs. ${formatCurrency(maturityAmount).replace('₹', '')}`,
       ],
     ],
   });
+
+  // --------------------------------------------------
+  // MONTHLY RD NON-PROFIT BREAKDOWN (IF APPLICABLE)
+  // --------------------------------------------------
+
+  if (isMonthly && accountData.monthlyNonProfitBreakdown) {
+    const mb = accountData.monthlyNonProfitBreakdown;
+    const npStartY = (doc as any).lastAutoTable.finalY + 8;
+
+    doc.setFontSize(12);
+    doc.setFont('helvetica', 'bold');
+    doc.text('Monthly RD Non-Profit & Deposit Breakdown', 14, npStartY);
+
+    autoTable(doc, {
+      startY: npStartY + 4,
+      theme: 'grid',
+      styles: { fontSize: 8.5, cellPadding: 2.5 },
+      headStyles: { fontStyle: 'bold' },
+      head: [['Rule / Item', 'Value']],
+      body: [
+        ['Expected Total Deposits', `Rs. ${formatCurrency(mb.expectedTotalDeposits).replace('₹', '')}`],
+        ['Missing Installments', mb.missedInstallmentsCount > 0 ? `${mb.missedInstallmentsCount} (${mb.missedInstallmentMonths.join(', ')})` : 'None (0)'],
+        [`Required Final 3-Month Amount (${mb.final3MonthsLabel})`, `Rs. ${formatCurrency(mb.requiredFinal3MonthAmount).replace('₹', '')}`],
+        ['Actual Final 3-Month Deposits', `Rs. ${formatCurrency(mb.actualFinal3MonthDeposits).replace('₹', '')}`],
+        ['Final 3-Month Excess Non-Profit', `Rs. ${formatCurrency(mb.final3MonthExcessNonProfit).replace('₹', '')}`],
+        ['Final Installment Payment Date / Deadline', `${mb.finalInstallmentPaymentDate || '-'} (Deadline: ${mb.finalInstallmentDeadline || '-'})`],
+        ['Late Final Installment Non-Profit (15-Day Rule)', `Rs. ${formatCurrency(mb.lateFinalInstallmentNonProfit).replace('₹', '')}`],
+        ['Total Non-Profit Allocation', `Rs. ${formatCurrency(mb.totalNonProfitAllocation).replace('₹', '')}`],
+      ],
+    });
+  }
 
   // --------------------------------------------------
   // CALCULATION METHODOLOGY
@@ -144,16 +192,16 @@ export const generateRDReport = (data: RDAccountData) => {
 
   const methodology = isMonthly
     ? [
-        'RD Type: Monthly Recurring Deposit',
-        'Monthly installments are evaluated according to their remaining tenure.',
-        'Interest is calculated using the applicable annual interest rate converted to a monthly rate.',
-        'Each monthly installment earns interest for the remaining months until maturity.',
+        `RD Type: Monthly Recurring Deposit (Apply Final 3-Month Rule: ${accountData.applyFinal3MonthRule === false ? 'NO' : 'YES'})`,
+        'Monthly installments earn interest only on eligible RD deposits at the monthly compounding rate.',
+        'Final 3-Month Excess Rule and Final Installment 15-Day Rule (Maturity Date - 15 days) are evaluated separately.',
       ]
     : [
-        'RD Type: Daily Recurring Deposit',
-        'The deposited amount is normalized across the calculation period.',
-        'Interest is calculated progressively according to the number of days each amount remains invested.',
-        'The applicable annual interest rate is used for the calculation.',
+        `RD Type: Daily Recurring Deposit (Apply Final 90-Day Rule: ${accountData.applyFinal90DayRule === false ? 'NO' : 'YES'})`,
+        'Maturity is calculated strictly from actual deposited amounts using the company Daily RD formula.',
+        accountData.applyFinal90DayRule === false
+          ? 'Final 90-Day Rule is set to NO: standard Daily RD calculation applied with Non-Profit A = Rs. 0.00.'
+          : 'Final 90-Day Rule is set to YES: excess final 90-day deposits above Daily Installment x 90 are separated into Non-Profit A.',
       ];
 
   let methodologyY = methodologyStartY + 7;
@@ -180,23 +228,25 @@ export const generateRDReport = (data: RDAccountData) => {
   doc.text('Ledger Transaction Summary', 14, ledgerStartY);
 
   const ledgerRows = transactions.map((transaction: any, index: number) => {
+    const creditVal =
+      transaction.receiptCredit != null
+        ? `Rs. ${Number(transaction.receiptCredit).toFixed(2)}`
+        : String(transaction.rawReceiptCredit || transaction.rawReceipt || transaction.payment || '');
+    const debitVal =
+      transaction.paymentDebit != null && transaction.paymentDebit !== ''
+        ? `Rs. ${Number(transaction.paymentDebit).toFixed(2)}`
+        : transaction.debit != null
+        ? `Rs. ${Number(transaction.debit).toFixed(2)}`
+        : '';
     return [
       String(transaction.rowNum || index + 1),
       String(transaction.date || ''),
+      String(transaction.sourceDocumentName || accountData.fileName || ''),
       String(transaction.particulars || ''),
-      transaction.debit != null
-        ? `Rs. ${Number(transaction.debit).toFixed(2)}`
-        : '',
-      String(
-        transaction.rawReceipt ||
-        transaction.payment ||
-        ''
-      ),
-      transaction.balance != null
+      debitVal,
+      creditVal,
+      transaction.balance != null && transaction.balance !== ''
         ? `Rs. ${Number(transaction.balance).toFixed(2)}`
-        : '',
-      transaction.intPaid != null
-        ? `Rs. ${Number(transaction.intPaid).toFixed(2)}`
         : '',
     ];
   });
@@ -205,8 +255,8 @@ export const generateRDReport = (data: RDAccountData) => {
     ledgerRows.push([
       '-',
       '-',
-      'No transaction records available',
       '-',
+      'No transaction records available',
       '-',
       '-',
       '-',
@@ -228,11 +278,11 @@ export const generateRDReport = (data: RDAccountData) => {
       [
         '#',
         'Date',
+        'Source Document',
         'Particulars',
         'Debit',
         'Receipt/Credit',
         'Balance',
-        'Interest Paid',
       ],
     ],
     body: ledgerRows,

@@ -916,7 +916,8 @@ export function calculateDailyRDNonProfitMaturity(
   tenureDays: number = 365,
   accountOpeningDate?: Date | null,
   accountMaturityDate?: Date | null,
-  schemeName?: string
+  schemeName?: string,
+  applyFinal90DayRule: boolean = true
 ) {
   // Filter valid transactions with positive deposit amount
   const validTxns = transactions.filter(
@@ -1015,10 +1016,12 @@ export function calculateDailyRDNonProfitMaturity(
     if (amt <= 0) continue;
 
     const txnDate = getTransactionDate(txn);
-    // Duplicate transaction prevention (if row has receipt number or identical row signature)
-    const txnKey = txn.receiptNumber
+    // Preserve explicit Option B reviewed entries via entryId; otherwise retain legacy receipt/row deduplication
+    const txnKey = txn.entryId
+      ? `entry:${txn.entryId}`
+      : txn.receiptNumber
       ? `rcpt:${txn.receiptNumber}`
-      : `${txn.rowNum}_${txnDate ? txnDate.getTime() : 0}_${amt}_${txn.particulars || ''}`;
+      : `${txn.sourceDocumentId || 'doc'}_${txn.rowNum}_${txnDate ? txnDate.getTime() : 0}_${amt}_${txn.particulars || ''}`;
 
     if (seenTxnKeys.has(txnKey)) {
       continue;
@@ -1054,9 +1057,13 @@ export function calculateDailyRDNonProfitMaturity(
   // 4. Required 90-day amount = Daily Installment * 90
   const required90DayAmount = roundMoney(normalizedDailyAmount * 90);
 
-  // 5. Non-profit amount A = Math.max(0, actualFinal90DayDeposits - required90DayAmount)
-  // Post-maturity deposits must not automatically be included in A. Handle them separately.
-  const nonProfitAmount = Math.max(0, actualFinal90DayDeposits - required90DayAmount);
+  // 5. Non-profit amount A:
+  //    YES -> Apply existing final 90-day adjustment rule: A = Math.max(0, actualFinal90DayDeposits - required90DayAmount)
+  //    NO  -> Do not apply final 90-day adjustment: A = 0 (standard Daily RD calculation)
+  //    Post-maturity deposits must not automatically be included in A. Handle them separately.
+  const nonProfitAmount = applyFinal90DayRule
+    ? Math.max(0, actualFinal90DayDeposits - required90DayAmount)
+    : 0;
   const A = roundMoney(nonProfitAmount);
 
   // Total actual deposits during the entire RD period (excluding post-maturity deposits)
@@ -1093,6 +1100,7 @@ export function calculateDailyRDNonProfitMaturity(
     finalMaturityAmount: finalMaturityResult,
     totalInterest,
     dailyInstallment: normalizedDailyAmount,
+    applyFinal90DayRule,
     firstInstallmentDate: formatDateDisplay(firstInstallmentDate),
     maturityDate: formatDateDisplay(maturityDateObj),
     periodStartDate: formatDateDisplay(periodStartObj),
@@ -1121,6 +1129,7 @@ export function calculateDailyRDNonProfitMaturity(
     calculationResultY,
     roundedY,
     rawY,
+    applyFinal90DayRule,
     dailyRDAdjustment,
   };
 }
@@ -1136,7 +1145,8 @@ function calculateDailyRD(
   tenureDays: number,
   accountOpeningDate?: Date | null,
   accountMaturityDate?: Date | null,
-  schemeName?: string
+  schemeName?: string,
+  applyFinal90DayRule: boolean = true
 ) {
   const result = calculateDailyRDNonProfitMaturity(
     transactions,
@@ -1146,7 +1156,8 @@ function calculateDailyRD(
     tenureDays,
     accountOpeningDate,
     accountMaturityDate,
-    schemeName
+    schemeName,
+    applyFinal90DayRule
   );
 
   return {
